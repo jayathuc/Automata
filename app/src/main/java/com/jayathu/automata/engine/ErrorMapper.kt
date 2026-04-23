@@ -138,6 +138,30 @@ object ErrorMapper {
             }
         }
 
+        // Uber booking-fallback: cancellation failed. A real request may be active.
+        if (reason.startsWith("UBER_FALLBACK_CANCEL_FAILED")) {
+            return Pair(
+                "Open Uber now — a request may be active.",
+                "Uber price was read via the booking fallback, but cancellation could not be confirmed. Open Uber immediately and manually cancel any active ride request to avoid being charged."
+            )
+        }
+
+        // Uber booking-fallback: reached the confirming screen but no price appeared.
+        if (reason.startsWith("UBER_FALLBACK_PRICE_UNREADABLE")) {
+            return Pair(
+                "Uber fare could not be read.",
+                "Uber did not display a price even on the booking screen. This may be a service-area limitation. Try again later or select a different ride type."
+            )
+        }
+
+        // Uber booking-fallback: fare kept expiring during price lookup.
+        if (reason.startsWith("UBER_FARE_EXPIRED")) {
+            return Pair(
+                "Uber fares kept expiring before we could read the price.",
+                "This can happen during high demand. Try again in a few moments, or check the Uber app manually."
+            )
+        }
+
         // Price reading failures
         if (reason.contains("Could not determine prices", true) || reason.contains("No price found", true)) {
             return Pair(

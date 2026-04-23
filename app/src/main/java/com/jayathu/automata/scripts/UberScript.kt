@@ -103,10 +103,15 @@ object UberScript {
             steps.add(selectSearchResult(destination))
         }
 
+        val mapped = mapRideType(rideType)
         steps.addAll(listOf(
             waitForRideOptions(),
-            readPrice(mapRideType(rideType))
+            readPrice(mapped)
         ))
+        // If readPrice couldn't find a fare next to the ride type, enter the booking flow
+        // to reveal the price on the "Confirming ride" screen and cancel. Steps are gated
+        // by collectedData["uber_price_fallback_needed"] and skip cleanly in the normal case.
+        steps.addAll(buildFallbackPriceReadSteps(mapped, context))
 
         return steps
     }
@@ -130,6 +135,8 @@ object UberScript {
         }
         steps.add(handleForMePrompt())
         steps.add(tapConfirmPickup())
+        // Fare-hidden routes show a "Continue without seeing fare?" dialog after confirm pickup.
+        steps.add(handleContinueWithoutFarePrompt())
         if (autoBypassSomeoneElse) {
             steps.add(handleNotForSomeoneElsePrompt())
         }
@@ -157,6 +164,7 @@ object UberScript {
         }
         steps.add(handleForMePrompt())
         steps.add(tapConfirmPickup())
+        steps.add(handleContinueWithoutFarePrompt())
         if (autoBypassSomeoneElse) {
             steps.add(handleNotForSomeoneElsePrompt())
         }
@@ -1148,7 +1156,7 @@ object UberScript {
         },
         timeoutMs = 30_000,
         maxRetries = 15,
-        action = { _, _ ->
+        action = { _, stepContext ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
@@ -1181,6 +1189,22 @@ object UberScript {
                     return@AutomationStep StepResult.Success
                 }
 
+                // Fare-hidden state: ride options screen is clearly up (vehicle + "Choose" button
+                // or "Gathering options" placeholder) but Uber hasn't populated prices. After a
+                // few waits, proceed so readPrice can run — it will trigger the booking fallback.
+                val hasChooseButton = ocr.fullText.contains("Choose", ignoreCase = true)
+                val isGatheringOptions = ocr.fullText.contains("Gathering options", ignoreCase = true)
+                if (hasVehicle && (hasChooseButton || isGatheringOptions)) {
+                    val count = (stepContext.collectedData["ride_options_no_price_count"]?.toIntOrNull() ?: 0) + 1
+                    stepContext.collectedData["ride_options_no_price_count"] = count.toString()
+                    if (count >= 4) {
+                        Log.w(TAG, "Ride options visible but no prices after $count waits — proceeding to readPrice (fallback will handle)")
+                        return@AutomationStep StepResult.Success
+                    }
+                    Log.i(TAG, "Ride options visible without prices (retry $count/4, hasChoose=$hasChooseButton, gathering=$isGatheringOptions)")
+                    return@AutomationStep StepResult.Retry("Waiting for Uber to populate prices")
+                }
+
                 Log.i(TAG, "Not ride options yet. hasPrice=$hasPrice hasVehicle=$hasVehicle")
             }
 
@@ -1197,8 +1221,8 @@ object UberScript {
         waitCondition = { root ->
             root.packageName?.toString() == PACKAGE
         },
-        timeoutMs = 30_000,
-        maxRetries = 15,
+        timeoutMs = 15_000,
+        maxRetries = 7,
         action = { _, stepContext ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
@@ -1246,6 +1270,16 @@ object UberScript {
                     val retryCount = stepContext.collectedData["price_retry_count"]?.toIntOrNull() ?: 0
                     stepContext.collectedData["price_retry_count"] = (retryCount + 1).toString()
 
+                    // Uber's ride-options sheet sometimes opens half-collapsed, hiding
+                    // all rows except Moto. Try expanding it once before giving up so
+                    // the requested ride type's label can appear.
+                    if (stepContext.collectedData["uber_sheet_expanded"] != "true") {
+                        stepContext.collectedData["uber_sheet_expanded"] = "true"
+                        Log.i(TAG, "'$uberRideType' label not visible — expanding ride options sheet")
+                        expandRideOptionsSheet(service)
+                        return@AutomationStep StepResult.Retry("Expanded ride options sheet")
+                    }
+
                     if (retryCount >= 5 && availableTypes.isNotEmpty()) {
                         // We've tried enough — the ride type genuinely isn't available
                         val available = availableTypes.joinToString(", ")
@@ -1281,9 +1315,23 @@ object UberScript {
                     }
                 }
 
+                // Shared helper: track persistent missing-price retries and trigger the
+                // booking-flow fallback once we've waited long enough for Uber to populate the fare.
+                fun missingPriceResult(reason: String): StepResult {
+                    val count = (stepContext.collectedData["price_missing_count"]?.toIntOrNull() ?: 0) + 1
+                    stepContext.collectedData["price_missing_count"] = count.toString()
+                    return if (count >= 5) {
+                        Log.w(TAG, "Price missing after $count retries ($reason) — triggering Uber booking fallback")
+                        stepContext.collectedData["uber_price_fallback_needed"] = uberRideType
+                        StepResult.Success
+                    } else {
+                        Log.w(TAG, "Price missing (retry $count/5): $reason")
+                        StepResult.Retry(reason)
+                    }
+                }
+
                 if (allPrices.isEmpty()) {
-                    Log.w(TAG, "No prices found in OCR")
-                    return@AutomationStep StepResult.Retry("No prices visible")
+                    return@AutomationStep missingPriceResult("No prices visible")
                 }
 
                 // Pick the price whose Y-center is closest to the ride type label.
@@ -1293,6 +1341,17 @@ object UberScript {
                         kotlin.math.abs(bounds.centerY() - rideBounds.centerY())
                     } else Int.MAX_VALUE
                 }!!
+
+                // If the closest price is in a different row, this ride type has no price shown.
+                val yDistance = matched.second?.let {
+                    kotlin.math.abs(it.centerY() - rideBounds.centerY())
+                } ?: Int.MAX_VALUE
+                val maxRowDistance = (rideBounds.height() * 1.5f).toInt().coerceAtLeast(80)
+                if (yDistance > maxRowDistance) {
+                    return@AutomationStep missingPriceResult(
+                        "Closest price too far from '$uberRideType' label (Δy=$yDistance > $maxRowDistance)"
+                    )
+                }
                 val price = matched.first
                 SecureLog.i(TAG, "Matched price for '$uberRideType': LKR $price " +
                         "(Y-distance=${matched.second?.let { kotlin.math.abs(it.centerY() - rideBounds.centerY()) }}, " +
@@ -1464,7 +1523,7 @@ object UberScript {
         timeoutMs = 10_000,
         delayAfterMs = 2000,
         maxRetries = 3,
-        action = { root, _ ->
+        action = { root, ctx ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
@@ -1491,6 +1550,15 @@ object UberScript {
                     ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
                     return@AutomationStep StepResult.Success
                 }
+            }
+
+            // The bottom sheet may be half-collapsed, hiding this ride type.
+            // Expand it once then retry before giving up.
+            if (ctx.collectedData["uber_choose_expand_done"] != "true") {
+                ctx.collectedData["uber_choose_expand_done"] = "true"
+                Log.i(TAG, "'$chooseText' not visible — expanding ride options sheet")
+                expandRideOptionsSheet(service)
+                return@AutomationStep StepResult.Retry("Expanded ride options sheet")
             }
 
             StepResult.Retry("Could not find '$chooseText' button")
@@ -2166,4 +2234,564 @@ object UberScript {
             StepResult.Skip("No 'someone else' prompt")
         }
     )
+
+    /**
+     * Handle the "Continue without seeing fare?" dialog that Uber shows when
+     * booking a route where the fare isn't displayed on ride options.
+     * Taps "Continue"; skips if the dialog isn't present.
+     */
+    private fun handleContinueWithoutFarePrompt() = AutomationStep(
+        name = "Handle 'Continue without seeing fare' dialog",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 6_000,
+        delayAfterMs = 1500,
+        maxRetries = 2,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            val ocr = ScreenReader.captureAndRead(service)
+            if (ocr != null) {
+                val text = ocr.fullText.lowercase()
+                if (text.contains("meet at") ||
+                    text.contains("confirming") ||
+                    text.contains("requesting") ||
+                    text.contains("looking for")) {
+                    return@AutomationStep StepResult.Skip("Past fare dialog")
+                }
+                val hasDialog = text.contains("without seeing fare") ||
+                    text.contains("without seeing") ||
+                    (text.contains("fare") && text.contains("continue"))
+                if (hasDialog) {
+                    Log.i(TAG, "Detected 'Continue without seeing fare' dialog")
+                    return@AutomationStep tapContinueButton(service, root)
+                }
+            }
+            StepResult.Skip("Fare dialog not present")
+        }
+    )
+
+    // ==========================================================================================
+    // FALLBACK PRICE-READ FLOW — when the ride options screen hides the fare, enter the
+    // booking flow just far enough to reveal the price on the "Confirming ride" screen,
+    // then cancel the request. Gated by collectedData["uber_price_fallback_needed"].
+    // ==========================================================================================
+
+    /**
+     * Uber sometimes opens the ride-options bottom sheet half-collapsed, hiding
+     * everything below the first option (Moto). Drag up from the sheet handle
+     * area to reveal Tuk/Car/Zip/Zip Intercity rows and their fares.
+     * Prefers anchoring the swipe at "Gathering options" text, else a visible
+     * vehicle label, else 75% of screen height.
+     */
+    private suspend fun expandRideOptionsSheet(service: AutomataAccessibilityService): Boolean {
+        val (screenW, screenH) = ActionExecutor.getScreenSize(service)
+        val centerX = screenW / 2f
+
+        var startY = screenH * 0.75f
+        var anchor = "screen 75%"
+        val ocr = ScreenReader.captureAndRead(service)
+        if (ocr != null) {
+            val anchors = listOf("Gathering options", "Moto", "Tuk", "Car", "Zip")
+            for (text in anchors) {
+                val b = ScreenReader.findTextBlocks(ocr, text).firstOrNull()?.bounds
+                if (b != null) {
+                    startY = b.centerY().toFloat()
+                    anchor = text
+                    break
+                }
+            }
+        }
+
+        val endY = screenH * 0.20f
+        Log.i(TAG, "Expanding ride options sheet: swipe from ($centerX,$startY anchor=$anchor) to ($centerX,$endY)")
+        val ok = ActionExecutor.swipe(service, centerX, startY, centerX, endY, durationMs = 500)
+        kotlinx.coroutines.delay(1000)
+        return ok
+    }
+
+    /**
+     * Tap a button by text, trying accessibility first then OCR.
+     * Returns true if a tap was dispatched (does not verify outcome).
+     */
+    private suspend fun tryTapByText(
+        service: AutomataAccessibilityService,
+        root: android.view.accessibility.AccessibilityNodeInfo,
+        primaryText: String,
+        alternates: List<String> = emptyList()
+    ): Boolean {
+        val candidates = listOf(primaryText) + alternates
+        for (text in candidates) {
+            val node = NodeFinder.findByText(root, text, exact = true)
+                ?: NodeFinder.findByText(root, text)
+            if (node != null) {
+                Log.i(TAG, "Tapping '$text' via accessibility")
+                if (ActionExecutor.click(node)) return true
+            }
+        }
+        val ocr = ScreenReader.captureAndRead(service) ?: return false
+        for (text in candidates) {
+            val blocks = ScreenReader.findTextBlocks(ocr, text)
+            if (blocks.isNotEmpty() && blocks.first().bounds != null) {
+                val b = blocks.first().bounds!!
+                Log.i(TAG, "Tapping '$text' via OCR at (${b.centerX()}, ${b.centerY()})")
+                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Wait for the "Confirming ride" / "Meet at your pick-up spot" screen to appear.
+     * Sets the safety sentinel collectedData["uber_fallback_in_progress"] so downstream
+     * logic knows a real Uber request is live and must be cancelled.
+     */
+    private fun fallbackWaitForConfirmingScreen() = AutomationStep(
+        name = "Wait for Uber confirming screen",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 12_000,
+        delayAfterMs = 1000,
+        maxRetries = 3,
+        action = { _, ctx ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            val ocr = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+
+            val text = ocr.fullText.lowercase()
+            val onConfirming = text.contains("meet at") ||
+                text.contains("pick-up spot") ||
+                text.contains("confirming") ||
+                text.contains("requesting")
+
+            if (onConfirming) {
+                ctx.collectedData["uber_fallback_in_progress"] = "true"
+                Log.w(TAG, "[fallback] On Uber confirming screen — booking live, will extract price and cancel")
+                return@AutomationStep StepResult.Success
+            }
+            SecureLog.verbose(TAG, "[fallback] Not yet on confirming screen: ${ocr.fullText.take(200)}")
+            StepResult.Retry("Not yet on confirming screen")
+        }
+    )
+
+    /**
+     * Tap the three-horizontal-dots icon next to "Meet at your pick-up spot" to expand
+     * trip details and reveal the fare. Three-tier strategy:
+     * 1. accessibility content-description (More/Trip details/Expand)
+     * 2. rightmost clickable node on the same row as "Meet at"
+     * 3. coordinate taps at x=92%/88%/95% of screen width
+     * Verifies success by detecting a price in re-OCR.
+     */
+    private fun fallbackExpandTripDetails() = AutomationStep(
+        name = "Expand Uber trip details (tap three-dots)",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 10_000,
+        delayAfterMs = 1500,
+        maxRetries = 3,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            val pricePattern = Regex("""(?:LKR|[Rr]s\.?)\s*(\d[\d,.]*)""", RegexOption.IGNORE_CASE)
+
+            suspend fun verifyPriceRevealed(): Boolean {
+                kotlinx.coroutines.delay(800)
+                val after = ScreenReader.captureAndRead(service) ?: return false
+                return after.blocks.any { pricePattern.containsMatchIn(it.text) }
+            }
+
+            // If a price is already visible, we're done
+            ScreenReader.captureAndRead(service)?.let { ocr ->
+                if (ocr.blocks.any { pricePattern.containsMatchIn(it.text) }) {
+                    Log.i(TAG, "[fallback] Price already visible, no expand needed")
+                    return@AutomationStep StepResult.Success
+                }
+            }
+
+            // Tier 1 — content description
+            val descCandidates = listOf("More options", "Trip details", "Expand", "More")
+            for (desc in descCandidates) {
+                val node = NodeFinder.findByContentDescription(root, desc)
+                if (node != null) {
+                    Log.i(TAG, "[fallback] Tap trip-details via content-desc='$desc'")
+                    if (ActionExecutor.click(node) || ActionExecutor.tapNodeCenter(service, node)) {
+                        if (verifyPriceRevealed()) return@AutomationStep StepResult.Success
+                    }
+                }
+            }
+
+            // Need "Meet at" anchor for tiers 2 and 3
+            val ocr2 = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+            val meetBlock = ScreenReader.findTextBlocks(ocr2, "Meet at").firstOrNull()
+                ?: ScreenReader.findTextBlocks(ocr2, "pick-up").firstOrNull()
+            if (meetBlock?.bounds == null) {
+                Log.w(TAG, "[fallback] Could not find 'Meet at' anchor")
+                return@AutomationStep StepResult.Retry("'Meet at' row not visible")
+            }
+            val meetY = meetBlock.bounds!!.centerY()
+            val (screenW, _) = ActionExecutor.getScreenSize(service)
+
+            // Tier 2 — rightmost clickable node near the "Meet at" Y
+            val rect = android.graphics.Rect()
+            val candidates = NodeFinder.findAllNodesRecursive(root) { n ->
+                if (!n.isClickable) return@findAllNodesRecursive false
+                n.getBoundsInScreen(rect)
+                if (rect.isEmpty) return@findAllNodesRecursive false
+                kotlin.math.abs(rect.centerY() - meetY) < 80 && rect.right > screenW * 0.75f
+            }
+            val rightmost = candidates.maxByOrNull { n ->
+                val r = android.graphics.Rect().also { n.getBoundsInScreen(it) }
+                r.right
+            }
+            if (rightmost != null) {
+                Log.i(TAG, "[fallback] Tap rightmost clickable near 'Meet at' row")
+                if (ActionExecutor.click(rightmost) || ActionExecutor.tapNodeCenter(service, rightmost)) {
+                    if (verifyPriceRevealed()) return@AutomationStep StepResult.Success
+                }
+            }
+
+            // Tier 3 — coordinate fallback
+            for (xRatio in listOf(0.92f, 0.88f, 0.95f)) {
+                Log.i(TAG, "[fallback] Coordinate tap for 3-dots at xRatio=$xRatio, y=$meetY")
+                ActionExecutor.tapAtCoordinates(service, screenW * xRatio, meetY.toFloat())
+                if (verifyPriceRevealed()) return@AutomationStep StepResult.Success
+            }
+
+            StepResult.Retry("Could not expand trip details")
+        }
+    )
+
+    /**
+     * OCR the confirming screen up to 4 times and extract the fare. If still no price,
+     * mark it unreadable but return Success — cancellation stages below MUST still run.
+     */
+    private fun fallbackExtractPrice(uberRideType: String) = AutomationStep(
+        name = "Extract Uber price from booking screen",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 10_000,
+        delayAfterMs = 500,
+        maxRetries = 1,
+        action = { _, ctx ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            val pricePattern = Regex("""(?:LKR|[Rr]s\.?)\s*(\d[\d,.]*)""", RegexOption.IGNORE_CASE)
+
+            for (attempt in 1..4) {
+                val ocr = ScreenReader.captureAndRead(service)
+                if (ocr != null) {
+                    SecureLog.verbose(TAG, "[fallback] extract pass $attempt: ${ocr.fullText.take(400)}")
+                    for (block in ocr.blocks) {
+                        val text = block.text
+                        val match = pricePattern.find(text) ?: run {
+                            val cleaned = text.replace(Regex("(?<=\\d)[lI](?=\\d)")) { "1" }
+                                .replace(Regex("(?<=\\d)O(?=\\d)")) { "0" }
+                            pricePattern.find(cleaned)
+                        }
+                        if (match != null) {
+                            val raw = ScreenReader.sanitizePrice(match.groupValues[1])
+                            val price = normalizePrice(raw)
+                            ctx.collectedData["uber_price"] = price
+                            ctx.collectedData["uber_price_via_booking"] = "true"
+                            SecureLog.i(TAG, "[fallback] Captured Uber price for $uberRideType: LKR $price")
+                            return@AutomationStep StepResult.Success
+                        }
+                    }
+                }
+                kotlinx.coroutines.delay(1500)
+            }
+
+            Log.w(TAG, "[fallback] Price still not visible after 4 OCR passes — marking unreadable, will cancel")
+            ctx.collectedData["uber_fallback_price_unreadable"] = "true"
+            StepResult.Success
+        }
+    )
+
+    private fun fallbackTapUnconfirmTrip() = AutomationStep(
+        name = "Tap 'Unconfirm trip'",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 1500,
+        maxRetries = 3,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            if (tryTapByText(service, root, "Unconfirm trip", listOf("Unconfirm", "Cancel trip"))) {
+                StepResult.Success
+            } else {
+                StepResult.Retry("Could not find 'Unconfirm trip' button")
+            }
+        }
+    )
+
+    private fun fallbackTapSkip() = AutomationStep(
+        name = "Tap 'Skip' on cancellation reason",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 1500,
+        maxRetries = 3,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            if (tryTapByText(service, root, "Skip")) {
+                StepResult.Success
+            } else {
+                // Some Uber variants don't show a reason screen — just skip this step
+                Log.i(TAG, "[fallback] No 'Skip' button, continuing")
+                StepResult.Skip("No reason-selection screen")
+            }
+        }
+    )
+
+    private fun fallbackTapCancelRequest() = AutomationStep(
+        name = "Tap 'Cancel request'",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 10_000,
+        delayAfterMs = 2000,
+        maxRetries = 5,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            if (tryTapByText(service, root, "Cancel request", listOf("Cancel Request", "CANCEL REQUEST"))) {
+                StepResult.Success
+            } else {
+                StepResult.Retry("Could not find 'Cancel request' button")
+            }
+        }
+    )
+
+    /**
+     * Terminal safety net. If we're still on a ride-in-progress screen:
+     * (1) try global back gestures, then (2) force-close Uber as a last resort.
+     * Returns Failure("UBER_FALLBACK_CANCEL_FAILED") if cancellation can't be confirmed —
+     * the user must check the Uber app manually.
+     */
+    private fun fallbackVerifyCancelledAndFinalize(context: Context) = AutomationStep(
+        name = "Verify Uber ride cancelled",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 10_000,
+        delayAfterMs = 1000,
+        maxRetries = 1,
+        action = { _, ctx ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            if (ctx.collectedData["uber_fallback_in_progress"] != "true") {
+                return@AutomationStep StepResult.Success
+            }
+
+            suspend fun onRideInProgress(): Boolean {
+                val ocr = ScreenReader.captureAndRead(service) ?: return true
+                val text = ocr.fullText.lowercase()
+                return text.contains("looking for") ||
+                    text.contains("finding your ride") ||
+                    text.contains("driver is on") ||
+                    text.contains("arriving in") ||
+                    text.contains("meet at") ||
+                    text.contains("confirming")
+            }
+
+            if (!onRideInProgress()) {
+                ctx.collectedData.remove("uber_fallback_in_progress")
+                if (ctx.collectedData["uber_fallback_price_unreadable"] == "true") {
+                    Log.w(TAG, "[fallback] Cancelled cleanly but price was unreadable")
+                    return@AutomationStep StepResult.Failure("UBER_FALLBACK_PRICE_UNREADABLE")
+                }
+                Log.i(TAG, "[fallback] Uber request cancelled cleanly")
+                return@AutomationStep StepResult.Success
+            }
+
+            Log.w(TAG, "[fallback] Still on ride-in-progress screen — emergency back gestures")
+            repeat(3) {
+                ActionExecutor.pressBack(service)
+                kotlinx.coroutines.delay(500)
+            }
+
+            if (!onRideInProgress()) {
+                ctx.collectedData.remove("uber_fallback_in_progress")
+                Log.w(TAG, "[fallback] Cancelled via back gestures")
+                if (ctx.collectedData["uber_fallback_price_unreadable"] == "true") {
+                    return@AutomationStep StepResult.Failure("UBER_FALLBACK_PRICE_UNREADABLE")
+                }
+                return@AutomationStep StepResult.Success
+            }
+
+            Log.e(TAG, "[fallback] Back gestures failed — force-closing Uber")
+            AutomationEngine.forceCloseApp(context, PACKAGE)
+            kotlinx.coroutines.delay(2000)
+            StepResult.Failure("UBER_FALLBACK_CANCEL_FAILED")
+        }
+    )
+
+    /**
+     * Walk through the booking flow (Choose → Confirm pickup → Confirming screen →
+     * expand details → read price) with an internal 3-attempt retry loop that handles
+     * Uber's "fare has expired" popup. Each sub-step runs with its own timeout and
+     * retries; between passes we OCR-detect the popup and, if present, tap "Ok" to
+     * return to ride options and restart the flow.
+     *
+     * Returns Failure("UBER_FARE_EXPIRED") if the popup keeps appearing on 3 attempts.
+     */
+    private fun fallbackEnterBookingAndCapturePrice(uberRideType: String) = AutomationStep(
+        name = "Enter Uber booking and capture price",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 180_000,
+        delayAfterMs = 500,
+        maxRetries = 0,
+        action = { _, ctx ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            suspend fun isFareExpired(): Boolean {
+                val ocr = ScreenReader.captureAndRead(service) ?: return false
+                val text = ocr.fullText.lowercase()
+                return text.contains("fare has expired") ||
+                    text.contains("fare expired") ||
+                    (text.contains("something went wrong") && text.contains("request again"))
+            }
+
+            suspend fun dismissFareExpired() {
+                val r = service.getRootNode() ?: return
+                Log.w(TAG, "[fallback] Dismissing fare-expired popup")
+                tryTapByText(service, r, "Ok", listOf("OK", "Okay"))
+                kotlinx.coroutines.delay(2500)
+            }
+
+            // Run one sub-step with its own timeout/retry budget. Returns:
+            //   "success"           — step completed (Success/SuccessWithData/Skip)
+            //   "fare_expired"      — Uber's fare-expired popup appeared
+            //   "failure:<reason>"  — step failed or timed out
+            suspend fun runSubStep(step: AutomationStep): String {
+                val deadline = System.currentTimeMillis() + step.timeoutMs
+                var attempts = 0
+                while (System.currentTimeMillis() < deadline && attempts <= step.maxRetries) {
+                    if (isFareExpired()) return "fare_expired"
+                    val r = service.getRootNode()
+                    if (r == null) {
+                        kotlinx.coroutines.delay(300)
+                        continue
+                    }
+                    if (!step.waitCondition(r)) {
+                        kotlinx.coroutines.delay(400)
+                        continue
+                    }
+                    when (val result = step.action(r, ctx)) {
+                        is StepResult.Success,
+                        is StepResult.SuccessWithData,
+                        is StepResult.Skip -> {
+                            kotlinx.coroutines.delay(step.delayAfterMs)
+                            return "success"
+                        }
+                        is StepResult.Retry -> {
+                            if (isFareExpired()) return "fare_expired"
+                            attempts++
+                            kotlinx.coroutines.delay(600)
+                        }
+                        is StepResult.Failure -> return "failure:${result.reason}"
+                    }
+                }
+                return if (isFareExpired()) "fare_expired" else "failure:Timed out in '${step.name}'"
+            }
+
+            val subSteps = listOf(
+                tapChooseRide(uberRideType),
+                tapConfirmPickup(),
+                handleContinueWithoutFarePrompt(),
+                handleNotForSomeoneElsePrompt(),
+                fallbackWaitForConfirmingScreen(),
+                fallbackExpandTripDetails(),
+                fallbackExtractPrice(uberRideType)
+            )
+
+            for (attempt in 1..3) {
+                Log.i(TAG, "[fallback] Booking-flow attempt $attempt/3")
+                var fareExpiredHit = false
+
+                for (subStep in subSteps) {
+                    when (val result = runSubStep(subStep)) {
+                        "success" -> {
+                            // continue to next sub-step
+                        }
+                        "fare_expired" -> {
+                            Log.w(TAG, "[fallback] Fare-expired popup during '${subStep.name}' (attempt $attempt)")
+                            dismissFareExpired()
+                            // If we had marked the request as live, we're no longer on the
+                            // confirming screen — clear so downstream cancellation is a no-op
+                            ctx.collectedData.remove("uber_fallback_in_progress")
+                            fareExpiredHit = true
+                            break
+                        }
+                        else -> {
+                            val reason = result.removePrefix("failure:")
+                            Log.w(TAG, "[fallback] Sub-step '${subStep.name}' failed: $reason")
+                            return@AutomationStep StepResult.Failure(reason)
+                        }
+                    }
+                }
+
+                if (!fareExpiredHit) return@AutomationStep StepResult.Success
+            }
+
+            Log.e(TAG, "[fallback] Fare expired 3 times — giving up")
+            StepResult.Failure("UBER_FARE_EXPIRED")
+        }
+    )
+
+    /**
+     * Builds the gated fallback chain. The first step (gate) checks
+     * collectedData["uber_price_fallback_needed"] and flips a shared @Volatile flag;
+     * subsequent steps short-circuit their waitCondition and action when the flag is set
+     * to "skip" — mirrors buildConditionalBookingSteps in RideOrchestrator.
+     */
+    private fun buildFallbackPriceReadSteps(
+        uberRideType: String,
+        context: Context
+    ): List<AutomationStep> {
+        val skipFallback = object { @Volatile var value = true }
+
+        val gateStep = AutomationStep(
+            name = "[Uber fallback] Check if fallback needed",
+            waitCondition = { true },
+            timeoutMs = 1_000,
+            delayAfterMs = 0,
+            action = { _, ctx ->
+                val needed = ctx.collectedData["uber_price_fallback_needed"] == uberRideType
+                skipFallback.value = !needed
+                if (needed) {
+                    Log.w(TAG, "[fallback] Price missing for $uberRideType — entering Uber booking flow to extract price")
+                    StepResult.Success
+                } else {
+                    StepResult.Skip("Price captured normally, fallback not needed")
+                }
+            }
+        )
+
+        val innerSteps = listOf(
+            fallbackEnterBookingAndCapturePrice(uberRideType),
+            fallbackTapUnconfirmTrip(),
+            fallbackTapSkip(),
+            fallbackTapCancelRequest(),
+            fallbackVerifyCancelledAndFinalize(context)
+        )
+
+        val gated = innerSteps.map { step ->
+            AutomationStep(
+                name = "[Uber fallback] ${step.name}",
+                waitCondition = { root -> if (skipFallback.value) true else step.waitCondition(root) },
+                timeoutMs = step.timeoutMs,
+                maxRetries = step.maxRetries,
+                delayAfterMs = step.delayAfterMs,
+                delayBeforeMs = step.delayBeforeMs,
+                action = { root, ctx ->
+                    if (skipFallback.value) StepResult.Skip("Fallback not needed")
+                    else step.action(root, ctx)
+                }
+            )
+        }
+
+        return listOf(gateStep) + gated
+    }
 }

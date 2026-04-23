@@ -705,20 +705,23 @@ object PickMeScript {
                 ActionExecutor.clearText(dropField)
                 if (ActionExecutor.setText(dropField, destination)) {
                     Log.i(TAG, "Destination text set successfully")
-                    // Poll for search suggestions instead of fixed delay
+                    // Poll for search suggestions instead of fixed delay.
+                    // Require >=2 candidate blocks so a lingering saved-shortcut
+                    // row doesn't trick us into exiting before real results render.
                     val pollStart = System.currentTimeMillis()
                     val skipTexts = setOf("PICKUP", "DROP", "Saved", "Set location",
-                        "Book for", "One way", "Return trip", "Your Location", "Where are you going")
+                        "Book for", "One way", "Return trip", "Your Location", "Where are you going",
+                        "Home", "Work", "Office", "Recent", "Favourites", "Favorites", "My places")
                     while (System.currentTimeMillis() - pollStart < 2500) {
                         val pollOcr = ScreenReader.captureAndRead(service)
                         if (pollOcr != null) {
-                            val hasSuggestions = pollOcr.blocks.any { block ->
+                            val candidates = pollOcr.blocks.count { block ->
                                 val top = block.bounds?.top ?: 0
                                 top in 700..1500 && block.text.length > 3 &&
                                 skipTexts.none { block.text.contains(it, ignoreCase = true) }
                             }
-                            if (hasSuggestions) {
-                                Log.i(TAG, "Destination suggestions appeared after ${System.currentTimeMillis() - pollStart}ms")
+                            if (candidates >= 2) {
+                                Log.i(TAG, "Destination suggestions appeared after ${System.currentTimeMillis() - pollStart}ms ($candidates candidates)")
                                 break
                             }
                         }
@@ -748,8 +751,9 @@ object PickMeScript {
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
-            // Brief pause for the most relevant result to settle at the top
-            kotlinx.coroutines.delay(50)
+            // Let the suggestion list settle — long destinations take longer to
+            // populate, and the topmost row is usually the most relevant.
+            kotlinx.coroutines.delay(600)
             Log.i(TAG, "Looking for search results via OCR...")
 
             // Use OCR to find the search result and tap it via coordinates
@@ -759,10 +763,12 @@ object PickMeScript {
                 SecureLog.verbose(TAG, "Search results OCR: ${ocr.fullText.take(400)}")
 
                 // Filter to blocks in the results area (below DROP field, above keyboard)
-                // Skip UI elements like PICKUP, DROP, Saved, Set location, keyboard keys, etc.
+                // Skip UI elements like PICKUP, DROP, Saved, Set location, keyboard keys,
+                // plus saved-location shortcut labels so we don't tap Home/Work rows.
                 val skipTexts = setOf("PICKUP", "DROP", "Saved", "Set location",
                     "Book for", "One way", "Return trip", "Skip", "Done", "GIF",
-                    "English", "Your Location", "Where are you going")
+                    "English", "Your Location", "Where are you going",
+                    "Home", "Work", "Office", "Recent", "Favourites", "Favorites", "My places")
                 val resultCandidates = ocr.blocks
                     .filter { block ->
                         val top = block.bounds?.top ?: 0
@@ -772,28 +778,13 @@ object PickMeScript {
                     }
                     .sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
 
-                val isPlusCodeDest = isPlusCode(destination)
-
-                // For Plus Codes, skip word matching — the resolved address won't
-                // contain the Plus Code text. Just tap the first result.
-                if (!isPlusCodeDest) {
-                    val destWords = destination.split(" ").filter { it.length > 2 }
-                    for (word in destWords) {
-                        val match = resultCandidates.find { it.text.contains(word, ignoreCase = true) }
-                        if (match?.bounds != null) {
-                            val b = match.bounds!!
-                            SecureLog.verbose(TAG, "Tapping result matching '$word': '${match.text}' at (${screenCenterX(service)}, ${b.centerY()})")
-                            ActionExecutor.tapAtCoordinates(service, screenCenterX(service), b.centerY().toFloat())
-                            return@AutomationStep StepResult.Success
-                        }
-                    }
-                }
-
-                // Tap the first result — handles Plus Codes and short/generic destinations
+                // Always tap the topmost result — PickMe ranks the most relevant match
+                // at the top, and word-matching against a long destination was tapping
+                // saved shortcuts / stale rows that happened to share a word.
                 val firstResult = resultCandidates.firstOrNull()
                 if (firstResult?.bounds != null) {
                     val b = firstResult.bounds!!
-                    SecureLog.verbose(TAG, "Tapping first result (plusCode=$isPlusCodeDest): '${firstResult.text}' at (${screenCenterX(service)}, ${b.centerY()})")
+                    SecureLog.verbose(TAG, "Tapping topmost result: '${firstResult.text}' at (${screenCenterX(service)}, ${b.centerY()})")
                     ActionExecutor.tapAtCoordinates(service, screenCenterX(service), b.centerY().toFloat())
                     return@AutomationStep StepResult.Success
                 }
