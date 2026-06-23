@@ -116,18 +116,40 @@ object UberScript {
         return steps
     }
 
+    /**
+     * Race-mode booking from a cold launch. Mirrors the proven navigation in
+     * [buildSteps] (which powers Cheapest/Fastest) but skips the price-read
+     * stage, then appends the booking tail. Earlier versions of this method
+     * relied on a monolithic `ensureOnRideOptionsScreen` that didn't handle
+     * the setup/skip-prompt/home-screen transitions, which caused
+     * "Ride options did not appear" timeouts on cold launch.
+     */
     fun buildBookingSteps(context: Context, destination: String, rideType: String, pickupAddress: String = "", autoBypassSomeoneElse: Boolean = true): List<AutomationStep> {
-        // Uber may or may not remember the ride options screen after returnToHome.
-        // ensureOnRideOptionsScreen handles both cases: if already on ride options, it skips;
-        // if on home screen, it navigates through the full search flow.
         val mapped = mapRideType(rideType)
         val steps = mutableListOf(
+            verifyAppInstalled(context),
             launchApp(context),
-            ensureOnRideOptionsScreen(destination, pickupAddress),
-            selectRideType(mapped),
-            tapChooseRide(mapped)
+            checkAppSetupComplete(),
+            handleSkipPrompt(),
+            tapWhereToField()
         )
-        // Uber only shows the intercity flow (trip type, departure time, book) for Zip
+
+        if (pickupAddress.isNotBlank()) {
+            steps.add(enterPickupAddress(pickupAddress))
+            steps.add(selectPickupSearchResult(pickupAddress))
+            steps.add(enterDestination(destination))
+            steps.add(selectSearchResult(destination))
+        } else {
+            steps.add(enterDestination(destination))
+            steps.add(selectSearchResult(destination))
+        }
+
+        // Wait for ride options to render — no price read, race mode doesn't need prices.
+        steps.add(waitForRideOptions())
+
+        // Booking tail (same as before).
+        steps.add(selectRideType(mapped))
+        steps.add(tapChooseRide(mapped))
         if (mapped == ZIP_TEXT) {
             steps.add(handleIntercityTripPrompt())
             steps.add(handleDepartureTimePrompt())
@@ -135,7 +157,6 @@ object UberScript {
         }
         steps.add(handleForMePrompt())
         steps.add(tapConfirmPickup())
-        // Fare-hidden routes show a "Continue without seeing fare?" dialog after confirm pickup.
         steps.add(handleContinueWithoutFarePrompt())
         if (autoBypassSomeoneElse) {
             steps.add(handleNotForSomeoneElsePrompt())
@@ -2560,6 +2581,127 @@ object UberScript {
             } else {
                 StepResult.Retry("Could not find 'Cancel request' button")
             }
+        }
+    )
+
+    /**
+     * Tap the final cancel confirmation button on Uber's cancel flow.
+     * Pre-accept shows "Cancel request"; post-accept shows "Yes, cancel".
+     * Both endpoints look the same up to this point, so we probe both in one step.
+     */
+    private fun fallbackTapFinalCancel() = AutomationStep(
+        name = "Tap final cancel button",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 10_000,
+        delayAfterMs = 2000,
+        maxRetries = 5,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            if (tryTapByText(
+                    service,
+                    root,
+                    "Yes, cancel",
+                    listOf("YES, CANCEL", "Cancel request", "Cancel Request", "CANCEL REQUEST")
+                )
+            ) {
+                StepResult.Success
+            } else {
+                StepResult.Retry("Could not find final cancel button")
+            }
+        }
+    )
+
+    /**
+     * Cancel a live Uber request. Pre-accept and post-accept flows share the first
+     * three taps (3-dots → Unconfirm trip → Skip) and differ only on the final button
+     * ("Cancel request" vs "Yes, cancel"). fallbackTapFinalCancel probes both.
+     * Ends with verify + force-close safety net that emits RACE_CANCEL_FAILED_UBER.
+     */
+    fun buildCancelSteps(context: Context): List<AutomationStep> = listOf(
+        raceBringToForeground(context),
+        raceMarkUberInProgress(),
+        fallbackExpandTripDetails(),
+        fallbackTapUnconfirmTrip(),
+        fallbackTapSkip(),
+        fallbackTapFinalCancel(),
+        raceVerifyUberCancelled(context)
+    )
+
+    private fun raceBringToForeground(context: Context) = AutomationStep(
+        name = "Bring Uber to foreground",
+        waitCondition = { true },
+        timeoutMs = 5_000,
+        delayAfterMs = 1500,
+        action = { _, _ ->
+            if (AutomationEngine.bringToForeground(context, PACKAGE)) {
+                StepResult.Success
+            } else {
+                if (AutomationEngine.launchApp(context, PACKAGE)) StepResult.Success
+                else StepResult.Failure("Could not bring Uber to foreground")
+            }
+        }
+    )
+
+    /** Tell fallbackVerifyCancelledAndFinalize that an Uber request is live so it runs. */
+    private fun raceMarkUberInProgress() = AutomationStep(
+        name = "Mark Uber request live",
+        waitCondition = { true },
+        timeoutMs = 1_000,
+        action = { _, ctx ->
+            ctx.collectedData["uber_fallback_in_progress"] = "true"
+            // Clear any stale price-unreadable flag from a prior price-read fallback;
+            // we don't want the verify step to emit UBER_FALLBACK_PRICE_UNREADABLE here.
+            ctx.collectedData.remove("uber_fallback_price_unreadable")
+            StepResult.Success
+        }
+    )
+
+    /**
+     * Race-mode variant of fallbackVerifyCancelledAndFinalize that emits
+     * RACE_CANCEL_FAILED_UBER instead of UBER_FALLBACK_CANCEL_FAILED on failure.
+     */
+    private fun raceVerifyUberCancelled(context: Context) = AutomationStep(
+        name = "Verify Uber ride cancelled",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 10_000,
+        delayAfterMs = 1000,
+        maxRetries = 1,
+        action = { _, ctx ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            suspend fun onRideInProgress(): Boolean {
+                val ocr = ScreenReader.captureAndRead(service) ?: return true
+                val text = ocr.fullText.lowercase()
+                return text.contains("looking for") ||
+                    text.contains("finding your ride") ||
+                    text.contains("driver is on") ||
+                    text.contains("arriving in") ||
+                    text.contains("pick up in") ||
+                    text.contains("meet at") ||
+                    text.contains("confirming")
+            }
+
+            if (!onRideInProgress()) {
+                ctx.collectedData.remove("uber_fallback_in_progress")
+                Log.i(TAG, "[race-cancel] Uber cancelled cleanly")
+                return@AutomationStep StepResult.Success
+            }
+            Log.w(TAG, "[race-cancel] Still on ride-in-progress — emergency back gestures")
+            repeat(3) {
+                ActionExecutor.pressBack(service)
+                kotlinx.coroutines.delay(500)
+            }
+            if (!onRideInProgress()) {
+                ctx.collectedData.remove("uber_fallback_in_progress")
+                Log.w(TAG, "[race-cancel] Cancelled via back gestures")
+                return@AutomationStep StepResult.Success
+            }
+            Log.e(TAG, "[race-cancel] Back gestures failed — force-closing Uber")
+            AutomationEngine.forceCloseApp(context, PACKAGE)
+            kotlinx.coroutines.delay(2000)
+            StepResult.Failure("RACE_CANCEL_FAILED_UBER")
         }
     )
 

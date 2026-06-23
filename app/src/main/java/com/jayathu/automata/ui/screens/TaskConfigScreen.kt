@@ -192,17 +192,33 @@ fun TaskConfigScreen(
 
             // Decision mode
             Text("Decision Mode", style = MaterialTheme.typography.titleMedium)
+            val modes = listOf(DecisionMode.CHEAPEST, DecisionMode.FASTEST, DecisionMode.RACE)
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                listOf(DecisionMode.CHEAPEST, DecisionMode.FASTEST).forEachIndexed { index, mode ->
+                modes.forEachIndexed { index, mode ->
                     SegmentedButton(
                         selected = decisionMode == mode,
                         onClick = { decisionMode = mode },
-                        shape = SegmentedButtonDefaults.itemShape(index = index, count = 2)
+                        shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size)
                     ) {
-                        Text(if (mode == DecisionMode.CHEAPEST) "Cheapest" else "Fastest")
+                        Text(
+                            when (mode) {
+                                DecisionMode.CHEAPEST -> "Cheapest"
+                                DecisionMode.FASTEST -> "Fastest"
+                                DecisionMode.RACE -> "Race"
+                            }
+                        )
                     }
                 }
             }
+            Text(
+                text = when (decisionMode) {
+                    DecisionMode.CHEAPEST -> "Compares fares across apps and books the lower one."
+                    DecisionMode.FASTEST -> "Compares predicted wait times and books the faster one."
+                    DecisionMode.RACE -> "Books both apps — first driver match wins, the other is auto-cancelled."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             Spacer(modifier = Modifier.height(8.dp))
 

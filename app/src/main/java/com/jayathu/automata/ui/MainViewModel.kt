@@ -21,6 +21,7 @@ import com.jayathu.automata.engine.AutomationState
 import com.jayathu.automata.notification.AutomationNotificationManager
 import com.jayathu.automata.notification.AutomationControlOverlay
 import com.jayathu.automata.notification.ComparisonOverlay
+import com.jayathu.automata.notification.RideNotificationListener
 import com.jayathu.automata.engine.UiInspector
 import com.jayathu.automata.scripts.RideOrchestrator
 import com.jayathu.automata.service.AutomataAccessibilityService
@@ -36,7 +37,8 @@ data class AutomationUiState(
     val isRunning: Boolean = false,
     val currentStep: String = "",
     val result: AutomationResult? = null,
-    val accessibilityEnabled: Boolean = false
+    val accessibilityEnabled: Boolean = false,
+    val notificationAccessEnabled: Boolean = false
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -176,6 +178,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _showRunWarning.value = preferencesManager.showRunWarning
         _mapProvider.value = preferencesManager.mapProvider
         _googleMapsApiKey.value = preferencesManager.googleMapsApiKey
+
+        // Seed notification-access state from system settings, then observe the
+        // listener's bind flow as a live-change signal (grants and revocations
+        // both trigger bind/unbind, which re-fires this collector).
+        _automationState.value = _automationState.value.copy(
+            notificationAccessEnabled =
+                RideNotificationListener.hasNotificationAccess(application)
+        )
+        viewModelScope.launch {
+            RideNotificationListener.isConnected.collect {
+                _automationState.value = _automationState.value.copy(
+                    notificationAccessEnabled =
+                        RideNotificationListener.hasNotificationAccess(application)
+                )
+            }
+        }
 
         // Observe accessibility service state changes for notification updates.
         // Using collectLatest ensures the inner collector is cancelled when the
@@ -329,8 +347,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         service.getEngine()?.abort()
         controlOverlay?.dismiss()
         controlOverlay = null
-        // Explicitly dismiss the progress notification — don't rely on the
-        // engine state flow to emit a terminal state in time.
+        // Belt-and-braces: clear the progress notification directly before
+        // posting the aborted high-priority one. Engine cancellation can throw
+        // before its onComplete callback runs, so we can't rely on that path
+        // to clean up.
+        notificationManager.dismiss()
         notificationManager.updateFromState(AutomationState.Aborted)
         _automationState.value = _automationState.value.copy(
             isRunning = false,
@@ -351,6 +372,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openAccessibilitySettings() {
         AutomationEngine.openAccessibilitySettings(getApplication())
+    }
+
+    fun checkNotificationAccess(): Boolean {
+        val ctx = getApplication<Application>()
+        val granted = RideNotificationListener.hasNotificationAccess(ctx)
+        // If access is granted but the listener hasn't been bound yet
+        // (fresh install / app update / process restart), nudge the system to
+        // rebind so it's ready by the time the user starts a Race task.
+        if (granted && !RideNotificationListener.isConnected.value) {
+            RideNotificationListener.tryRebind(ctx)
+        }
+        _automationState.value = _automationState.value.copy(
+            notificationAccessEnabled = granted
+        )
+        return granted
+    }
+
+    fun openNotificationAccessSettings() {
+        RideNotificationListener.openNotificationAccessSettings(getApplication())
     }
 
     private val _dumpCountdown = MutableStateFlow(-1)

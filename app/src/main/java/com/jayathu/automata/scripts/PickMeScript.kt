@@ -85,6 +85,7 @@ object PickMeScript {
             launchApp(context),
             checkAppSetupComplete(),
             waitForHomeScreen(),
+            dismissRatePreviousRidePopup(),
             handleRidesUnavailable(context),
             checkAndEnableLocation(context),
             tapSearchBar()
@@ -107,20 +108,39 @@ object PickMeScript {
         return steps
     }
 
+    /**
+     * Race-mode booking from a cold launch. Mirrors the proven navigation in
+     * [buildSteps] (which powers Cheapest/Fastest) but skips the price-read
+     * stage, then appends the booking tail. The earlier monolithic
+     * `ensureOnRideOptionsScreen` path skipped the setup/home-screen wait,
+     * which made cold launches unreliable.
+     */
     fun buildBookingSteps(context: Context, destination: String, rideType: String, pickupAddress: String = ""): List<AutomationStep> {
         val mappedType = mapRideType(rideType)
-        // After force-close, PickMe starts from the home screen.
-        // ensureOnRideOptionsScreen handles both cases: if already on ride options, it skips;
-        // if on home screen, it navigates through the full search flow.
-        return listOf(
+        val steps = mutableListOf(
+            verifyAppInstalled(context),
             launchApp(context),
+            checkAppSetupComplete(),
+            waitForHomeScreen(),
+            dismissRatePreviousRidePopup(),
             handleRidesUnavailable(context),
             checkAndEnableLocation(context),
-            ensureOnRideOptionsScreen(destination, pickupAddress),
-            selectRideType(mappedType),
-            tapBookNow(),
-            tapConfirmPickup()
+            tapSearchBar()
         )
+
+        if (pickupAddress.isNotBlank()) {
+            steps.add(tapPickupFieldAndEnterAddress(pickupAddress))
+            steps.add(selectPickupSearchResult(pickupAddress))
+        }
+
+        steps.add(tapDropFieldAndEnterDestination(destination))
+        steps.add(selectSearchResult(destination))
+        steps.add(waitForRideOptions())
+        steps.add(selectRideType(mappedType))
+        // Skip readPriceViaOcr — race mode doesn't need prices. Proceed to book.
+        steps.add(tapBookNow())
+        steps.add(tapConfirmPickup())
+        return steps
     }
 
     /**
@@ -191,6 +211,83 @@ object PickMeScript {
     )
 
     /**
+     * Dismisses the "rate your last trip" popup that PickMe sometimes shows on
+     * launch after a completed ride.
+     *
+     * PickMe is a Flutter app, so the popup's "Skip" button is NOT exposed in the
+     * accessibility tree — node lookups return null and the popup never gets
+     * dismissed. We therefore locate "Skip" via OCR and tap by coordinates, the
+     * same approach the rest of this script uses. A rating-context check guards
+     * against a stray "Skip" label on another screen triggering an unwanted tap.
+     *
+     * The popup is fetched shortly after launch, so we poll briefly to catch it
+     * if it hasn't rendered yet, breaking as soon as the rating context appears.
+     */
+    private fun dismissRatePreviousRidePopup() = AutomationStep(
+        name = "Dismiss rate previous ride popup",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 6_000,
+        delayBeforeMs = 600,
+        delayAfterMs = 500,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Skip("No accessibility service")
+
+            fun isRatingContext(text: String): Boolean {
+                val t = text.lowercase()
+                return t.contains("rate") || t.contains("how was") ||
+                    t.contains("your trip") || t.contains("your ride") ||
+                    t.contains("how would you rate") || t.contains("rate your") ||
+                    t.contains("tip your") || t.contains("feedback")
+            }
+
+            // Poll briefly for the rating popup to appear (up to ~3 checks).
+            // Break immediately once detected so we don't slow down the common
+            // case where there's no popup at all.
+            var ocr = ScreenReader.captureAndRead(service)
+            var attempts = 0
+            while ((ocr == null || !isRatingContext(ocr.fullText)) && attempts < 2) {
+                kotlinx.coroutines.delay(600)
+                ocr = ScreenReader.captureAndRead(service)
+                attempts++
+            }
+
+            if (ocr == null) {
+                return@AutomationStep StepResult.Skip("Could not capture screen")
+            }
+            if (!isRatingContext(ocr.fullText)) {
+                return@AutomationStep StepResult.Skip("No rating popup visible")
+            }
+
+            SecureLog.verbose(TAG, "Rating popup OCR: ${ocr.fullText.take(300)}")
+
+            // Find the "Skip" button via OCR and tap it by coordinates.
+            val skipBlock = ScreenReader.findTextBlocks(ocr, "Skip")
+                .firstOrNull { it.bounds != null }
+            if (skipBlock?.bounds != null) {
+                val b = skipBlock.bounds!!
+                Log.i(TAG, "Rating popup detected, tapping 'Skip' at (${b.centerX()}, ${b.centerY()})")
+                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                kotlinx.coroutines.delay(500)
+                return@AutomationStep StepResult.Success
+            }
+
+            // Fallback: some builds may expose the button as a node.
+            val skipNode = NodeFinder.findByText(root, "Skip", exact = true)
+                ?: NodeFinder.findByText(root, "SKIP", exact = true)
+            val target = skipNode?.let {
+                if (it.isClickable) it else NodeFinder.findClickableParent(it)
+            }
+            if (target != null && ActionExecutor.click(target)) {
+                Log.i(TAG, "Dismissed rate-previous-ride popup via node click")
+                return@AutomationStep StepResult.Success
+            }
+
+            StepResult.Skip("Rating context present but no Skip button found")
+        }
+    )
+
+    /**
      * Detects if PickMe is showing a first-time setup screen (language selection,
      * registration, permissions) and fails with a clear message.
      */
@@ -239,8 +336,9 @@ object PickMeScript {
 
     /**
      * Detects if PickMe is showing the "rides is currently not available" screen.
-     * If detected, force-closes the app and relaunches it. This transient error
-     * typically resolves on relaunch.
+     * Recovery escalates: first try tapping the back arrow on the popup (cheap —
+     * dismisses the dialog and leaves the app warm). If the popup persists,
+     * force-close and relaunch. Often a transient state, so retries are generous.
      */
     private fun handleRidesUnavailable(context: Context) = AutomationStep(
         name = "Check rides availability",
@@ -249,8 +347,8 @@ object PickMeScript {
         },
         timeoutMs = 5_000,
         delayAfterMs = 2000,
-        maxRetries = 2,
-        action = { _, _ ->
+        maxRetries = 4,
+        action = { root, _ ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Skip("No accessibility service")
 
@@ -259,26 +357,56 @@ object PickMeScript {
                 return@AutomationStep StepResult.Skip("Could not capture screen")
             }
 
-            val text = ocr.fullText.lowercase()
-            SecureLog.verbose(TAG, "Rides availability check OCR: ${ocr.fullText.take(300)}")
+            if (!isRidesUnavailableText(ocr.fullText)) {
+                return@AutomationStep StepResult.Skip("Rides available")
+            }
+            SecureLog.verbose(TAG, "Rides unavailable OCR: ${ocr.fullText.take(300)}")
+            Log.w(TAG, "PickMe showing 'rides not available' — attempting recovery")
 
-            val isUnavailable = text.contains("rides") && text.contains("not available") ||
-                    text.contains("currently unavailable") ||
-                    text.contains("service is not available") ||
-                    text.contains("service unavailable")
-
-            if (isUnavailable) {
-                Log.w(TAG, "PickMe showing 'rides not available' — force-closing and relaunching")
-                AutomationEngine.forceCloseApp(context, PACKAGE)
-                kotlinx.coroutines.delay(1500)
-                AutomationEngine.launchApp(context, PACKAGE)
-                kotlinx.coroutines.delay(2000)
-                return@AutomationStep StepResult.Retry("Rides not available, relaunched app")
+            // Step 1 — try the popup's back arrow (accessibility node or system back).
+            val backNode = NodeFinder.findByContentDescription(root, "Back")
+                ?: NodeFinder.findByContentDescription(root, "Navigate up")
+            val tappedBack = if (backNode != null) {
+                Log.i(TAG, "Tapping back arrow node on popup")
+                ActionExecutor.click(backNode)
+            } else {
+                Log.i(TAG, "No back-arrow node found, pressing system back")
+                ActionExecutor.pressBack(service)
+                true
             }
 
-            StepResult.Skip("Rides available")
+            if (tappedBack) {
+                kotlinx.coroutines.delay(1500)
+                val followUpRoot = service.getRootNode()
+                val stillInPickMe = followUpRoot?.packageName?.toString() == PACKAGE
+                val followUpOcr = if (stillInPickMe) ScreenReader.captureAndRead(service) else null
+                val stillUnavailable = followUpOcr?.let { isRidesUnavailableText(it.fullText) } ?: true
+
+                if (stillInPickMe && !stillUnavailable) {
+                    Log.i(TAG, "Popup dismissed via back — re-checking on next retry")
+                    return@AutomationStep StepResult.Retry("Popup dismissed, re-checking state")
+                }
+            }
+
+            // Step 2 — force-close and relaunch.
+            Log.w(TAG, "Back didn't resolve — force-closing and relaunching")
+            AutomationEngine.forceCloseApp(context, PACKAGE)
+            kotlinx.coroutines.delay(1500)
+            AutomationEngine.launchApp(context, PACKAGE)
+            kotlinx.coroutines.delay(2000)
+            StepResult.Retry("Rides not available, relaunched app")
         }
     )
+
+    private fun isRidesUnavailableText(raw: String): Boolean {
+        val text = raw.lowercase()
+        return (text.contains("rides") && text.contains("not available")) ||
+            text.contains("currently unavailable") ||
+            text.contains("currently not available") ||
+            text.contains("service is not available") ||
+            text.contains("service unavailable") ||
+            text.contains("no rides available")
+    }
 
     /**
      * Check if PickMe shows a location error (e.g., "location update failed").
@@ -1355,6 +1483,305 @@ object PickMeScript {
             }
 
             StepResult.Retry("Could not find 'Book Now' button")
+        }
+    )
+
+    /**
+     * Cancel a live PickMe request. Handles both states:
+     *   pre-accept  → small "Cancel" link on the searching panel.
+     *   post-accept → bottom sheet shows "Your driver is on the way" / driver banner.
+     *                 Swipe up the panel → Cancel trip → Cancel booking → reason → Submit.
+     * Ends with a verify step that force-closes PickMe as a last resort and emits
+     * StepResult.Failure("RACE_CANCEL_FAILED_PICKME") if the app is still on a ride
+     * in-progress screen.
+     */
+    fun buildCancelSteps(context: Context): List<AutomationStep> = listOf(
+        bringToForeground(context),
+        detectCancelState(),
+        cancelPreAccept(),
+        swipeUpPostAcceptPanel(),
+        tapCancelTrip(),
+        tapCancelBookingConfirm(),
+        tapCancelReason(),
+        tapCancelSubmit(),
+        verifyCancelledAndFinalize(context)
+    )
+
+    private fun bringToForeground(context: Context) = AutomationStep(
+        name = "Bring PickMe to foreground",
+        waitCondition = { true },
+        timeoutMs = 5_000,
+        delayAfterMs = 1500,
+        action = { _, _ ->
+            if (AutomationEngine.bringToForeground(context, PACKAGE)) {
+                StepResult.Success
+            } else {
+                // Fallback — launch may still work even if bringToForeground didn't find the task
+                if (AutomationEngine.launchApp(context, PACKAGE)) StepResult.Success
+                else StepResult.Failure("Could not bring PickMe to foreground")
+            }
+        }
+    )
+
+    private fun detectCancelState() = AutomationStep(
+        name = "Detect PickMe cancel state",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 500,
+        maxRetries = 2,
+        action = { _, ctx ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            val ocr = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+            val text = ocr.fullText.lowercase()
+            val postAccept = text.contains("driver is on the way") ||
+                text.contains("your driver") ||
+                text.contains("contact driver") ||
+                text.contains("arriving") ||
+                text.contains("on the way")
+            ctx.collectedData["pickme_cancel_state"] = if (postAccept) "post" else "pre"
+            Log.i(TAG, "[cancel] PickMe state = ${ctx.collectedData["pickme_cancel_state"]}")
+            StepResult.Success
+        }
+    )
+
+    /** Gate helper: runs the inner action only if cancel state matches. */
+    private fun ifCancelState(state: String, step: AutomationStep): AutomationStep =
+        AutomationStep(
+            name = step.name,
+            waitCondition = step.waitCondition,
+            timeoutMs = step.timeoutMs,
+            delayAfterMs = step.delayAfterMs,
+            delayBeforeMs = step.delayBeforeMs,
+            maxRetries = step.maxRetries,
+            action = { root, ctx ->
+                if (ctx.collectedData["pickme_cancel_state"] != state) {
+                    StepResult.Skip("Cancel state != $state")
+                } else {
+                    step.action(root, ctx)
+                }
+            }
+        )
+
+    private fun cancelPreAccept() = ifCancelState("pre", AutomationStep(
+        name = "Tap PickMe 'Cancel'",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 1500,
+        maxRetries = 3,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            // Accessibility first
+            val node = NodeFinder.findByText(root, "Cancel", exact = true)
+                ?: NodeFinder.findByText(root, "Cancel")
+            if (node != null && ActionExecutor.click(node)) {
+                Log.i(TAG, "[cancel] Tapped PickMe Cancel via accessibility")
+                return@AutomationStep StepResult.Success
+            }
+            // OCR fallback — avoid tapping "Cancel trip"/"Cancel booking" which belong to post-accept
+            val ocr = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+            val cancelBlock = ocr.blocks
+                .filter { it.bounds != null }
+                .filter { b ->
+                    val t = b.text.trim()
+                    t.equals("Cancel", ignoreCase = true) ||
+                        (t.contains("Cancel", ignoreCase = true) &&
+                         !t.contains("trip", ignoreCase = true) &&
+                         !t.contains("booking", ignoreCase = true) &&
+                         t.length <= 20)
+                }
+                .firstOrNull()
+            if (cancelBlock?.bounds != null) {
+                val b = cancelBlock.bounds!!
+                Log.i(TAG, "[cancel] Tapping 'Cancel' via OCR at (${b.centerX()}, ${b.centerY()})")
+                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                return@AutomationStep StepResult.Success
+            }
+            StepResult.Retry("No 'Cancel' button found")
+        }
+    ))
+
+    private fun swipeUpPostAcceptPanel() = ifCancelState("post", AutomationStep(
+        name = "Swipe up PickMe driver panel",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 6_000,
+        delayAfterMs = 1500,
+        maxRetries = 2,
+        action = { _, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            val (screenW, screenH) = ActionExecutor.getScreenSize(service)
+            val centerX = screenW / 2f
+            var startY = screenH * 0.78f
+            val ocr = ScreenReader.captureAndRead(service)
+            if (ocr != null) {
+                val anchors = listOf("driver is on the way", "your driver", "arriving", "contact driver")
+                for (a in anchors) {
+                    val b = ScreenReader.findTextBlocks(ocr, a).firstOrNull()?.bounds
+                    if (b != null) { startY = b.centerY().toFloat(); break }
+                }
+            }
+            val endY = screenH * 0.20f
+            ActionExecutor.swipe(service, centerX, startY, centerX, endY, durationMs = 500)
+            kotlinx.coroutines.delay(1200)
+            StepResult.Success
+        }
+    ))
+
+    private fun tapCancelTrip() = ifCancelState("post", AutomationStep(
+        name = "Tap 'Cancel trip'",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 1500,
+        maxRetries = 3,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            val node = NodeFinder.findByText(root, "Cancel trip")
+                ?: NodeFinder.findByText(root, "CANCEL TRIP")
+            if (node != null && ActionExecutor.click(node)) return@AutomationStep StepResult.Success
+            val ocr = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+            val block = ScreenReader.findTextBlocks(ocr, "Cancel trip").firstOrNull()
+                ?: ScreenReader.findTextBlocks(ocr, "CANCEL TRIP").firstOrNull()
+            if (block?.bounds != null) {
+                val b = block.bounds!!
+                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                return@AutomationStep StepResult.Success
+            }
+            StepResult.Retry("No 'Cancel trip' found")
+        }
+    ))
+
+    private fun tapCancelBookingConfirm() = ifCancelState("post", AutomationStep(
+        name = "Tap 'Cancel booking'",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 1500,
+        maxRetries = 3,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            val node = NodeFinder.findByText(root, "Cancel booking")
+                ?: NodeFinder.findByText(root, "CANCEL BOOKING")
+                ?: NodeFinder.findByText(root, "Yes, cancel")
+            if (node != null && ActionExecutor.click(node)) return@AutomationStep StepResult.Success
+            val ocr = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+            val block = ScreenReader.findTextBlocks(ocr, "Cancel booking").firstOrNull()
+                ?: ScreenReader.findTextBlocks(ocr, "CANCEL BOOKING").firstOrNull()
+                ?: ScreenReader.findTextBlocks(ocr, "Yes, cancel").firstOrNull()
+            if (block?.bounds != null) {
+                val b = block.bounds!!
+                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                return@AutomationStep StepResult.Success
+            }
+            StepResult.Retry("No 'Cancel booking' found")
+        }
+    ))
+
+    private fun tapCancelReason() = ifCancelState("post", AutomationStep(
+        name = "Select cancel reason",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 1000,
+        maxRetries = 3,
+        action = { _, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            val ocr = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+            val reasonCandidates = listOf(
+                "Not required a ride right now",
+                "Not required",
+                "Don't need the ride",
+                "Changed my mind"
+            )
+            for (r in reasonCandidates) {
+                val block = ScreenReader.findTextBlocks(ocr, r).firstOrNull()
+                if (block?.bounds != null) {
+                    val b = block.bounds!!
+                    Log.i(TAG, "[cancel] Tapping reason '$r' at (${b.centerX()}, ${b.centerY()})")
+                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                    return@AutomationStep StepResult.Success
+                }
+            }
+            // Reason screens vary between PickMe versions — skip cleanly if none of
+            // the known reasons appear so we can still try Submit.
+            Log.i(TAG, "[cancel] No known reason option visible, skipping")
+            StepResult.Skip("No reason screen")
+        }
+    ))
+
+    private fun tapCancelSubmit() = ifCancelState("post", AutomationStep(
+        name = "Tap cancel Submit",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 1500,
+        maxRetries = 3,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+            val node = NodeFinder.findByText(root, "Submit")
+                ?: NodeFinder.findByText(root, "SUBMIT")
+                ?: NodeFinder.findByText(root, "Done")
+            if (node != null && ActionExecutor.click(node)) return@AutomationStep StepResult.Success
+            val ocr = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+            val block = ScreenReader.findTextBlocks(ocr, "Submit").firstOrNull()
+                ?: ScreenReader.findTextBlocks(ocr, "SUBMIT").firstOrNull()
+            if (block?.bounds != null) {
+                val b = block.bounds!!
+                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                return@AutomationStep StepResult.Success
+            }
+            // No submit button — reason may have auto-confirmed cancellation
+            Log.i(TAG, "[cancel] No Submit button visible, continuing")
+            StepResult.Skip("No Submit button")
+        }
+    ))
+
+    private fun verifyCancelledAndFinalize(context: Context) = AutomationStep(
+        name = "Verify PickMe cancelled",
+        waitCondition = { true },
+        timeoutMs = 10_000,
+        delayAfterMs = 1000,
+        maxRetries = 1,
+        action = { _, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            suspend fun onRideInProgress(): Boolean {
+                val ocr = ScreenReader.captureAndRead(service) ?: return true
+                val text = ocr.fullText.lowercase()
+                return text.contains("driver is on the way") ||
+                    text.contains("your driver") ||
+                    text.contains("arriving") ||
+                    text.contains("contact driver") ||
+                    text.contains("cancel trip") ||
+                    text.contains("cancel booking")
+            }
+
+            if (!onRideInProgress()) {
+                Log.i(TAG, "[cancel] PickMe cancelled cleanly")
+                return@AutomationStep StepResult.Success
+            }
+            Log.w(TAG, "[cancel] Still on ride-in-progress — emergency back gestures")
+            repeat(3) {
+                ActionExecutor.pressBack(service)
+                kotlinx.coroutines.delay(500)
+            }
+            if (!onRideInProgress()) {
+                Log.w(TAG, "[cancel] Cancelled via back gestures")
+                return@AutomationStep StepResult.Success
+            }
+            Log.e(TAG, "[cancel] Back gestures failed — force-closing PickMe")
+            AutomationEngine.forceCloseApp(context, PACKAGE)
+            kotlinx.coroutines.delay(2000)
+            StepResult.Failure("RACE_CANCEL_FAILED_PICKME")
         }
     )
 

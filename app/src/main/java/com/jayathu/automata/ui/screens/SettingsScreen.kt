@@ -422,23 +422,38 @@ private fun DefaultDecisionModeSelector(
                     .fillMaxWidth()
                     .clickable { onModeChange(mode) }
                     .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top
             ) {
                 RadioButton(
                     selected = currentMode == mode,
                     onClick = { onModeChange(mode) }
                 )
-                Text(
-                    text = when (mode) {
-                        DecisionMode.CHEAPEST -> "Cheapest"
-                        DecisionMode.FASTEST -> "Fastest"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(start = 8.dp)
-                )
+                Column(modifier = Modifier.padding(start = 8.dp, top = 12.dp)) {
+                    Text(
+                        text = decisionModeLabel(mode),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = decisionModeSubtitle(mode),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }
+}
+
+internal fun decisionModeLabel(mode: DecisionMode): String = when (mode) {
+    DecisionMode.CHEAPEST -> "Cheapest price"
+    DecisionMode.FASTEST -> "Shortest ETA"
+    DecisionMode.RACE -> "Race"
+}
+
+internal fun decisionModeSubtitle(mode: DecisionMode): String = when (mode) {
+    DecisionMode.CHEAPEST -> "Compares fares across apps and books the lower one."
+    DecisionMode.FASTEST -> "Compares predicted wait times and books the faster one."
+    DecisionMode.RACE -> "Books both apps — first driver match wins, the other is auto-cancelled."
 }
 
 @Composable

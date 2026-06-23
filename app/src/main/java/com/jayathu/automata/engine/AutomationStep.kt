@@ -9,13 +9,21 @@ data class AutomationStep(
     val timeoutMs: Long = 10_000,
     val maxRetries: Int = 2,
     val delayBeforeMs: Long = 0,
-    val delayAfterMs: Long = 300
+    val delayAfterMs: Long = 300,
+    // When non-null: Failure / TimedOut outcomes become Skipped instead of
+    // aborting the sequence. The reason is written to collectedData[softFailKey]
+    // so downstream steps can react. Additionally, once any step with a given
+    // softFailKey has failed, subsequent steps carrying the *same* softFailKey
+    // are skipped instantly (no wait, no retries) — this lets a booking chain
+    // short-circuit without eating N × timeoutMs of dead waiting.
+    val softFailKey: String? = null
 )
 
 data class StepContext(
     var stepIndex: Int,
     val totalSteps: Int,
-    val collectedData: MutableMap<String, String> = mutableMapOf()
+    val collectedData: MutableMap<String, String> = mutableMapOf(),
+    val failedSoftChains: MutableSet<String> = mutableSetOf()
 )
 
 sealed class StepResult {

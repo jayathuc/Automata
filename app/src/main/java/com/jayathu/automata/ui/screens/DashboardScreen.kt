@@ -3,9 +3,12 @@ package com.jayathu.automata.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,8 +25,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsBike
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
@@ -32,6 +39,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -57,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.jayathu.automata.data.model.TaskConfig
+import com.jayathu.automata.data.model.swapped
 import com.jayathu.automata.engine.AutomationResult
 import com.jayathu.automata.engine.ErrorMapper
 import com.jayathu.automata.ui.AutomationUiState
@@ -75,9 +85,11 @@ fun DashboardScreen(
     onAddTask: () -> Unit,
     onEditTask: (Long) -> Unit,
     onGoTask: (TaskConfig) -> Unit,
+    onSaveReversed: (TaskConfig) -> Unit = {},
     onAbort: () -> Unit,
     onClearResult: () -> Unit,
     onEnableAccessibility: () -> Unit,
+    onEnableNotificationAccess: () -> Unit = {},
     onDumpUi: () -> Unit,
     onSettingsClick: () -> Unit
 ) {
@@ -224,6 +236,54 @@ fun DashboardScreen(
                 }
             }
 
+            // Notification-access banner (optional — powers Race mode).
+            // Styled as a reminder (tertiary) rather than an error since tasks
+            // using Cheapest / Shortest ETA modes work fine without it.
+            AnimatedVisibility(visible = !automationState.notificationAccessEnabled) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.Notifications,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Notification access (for Race mode)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                "Lets us detect which app confirms a driver first",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        Button(
+                            onClick = onEnableNotificationAccess,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.tertiary
+                            )
+                        ) {
+                            Text("Enable")
+                        }
+                    }
+                }
+            }
+
             // UI dump countdown banner
             AnimatedVisibility(visible = dumpCountdown >= 0) {
                 Card(
@@ -342,19 +402,22 @@ fun DashboardScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val runOrWarn: (TaskConfig) -> Unit = { c ->
+                        if (showRunWarning) {
+                            pendingConfig = c
+                        } else {
+                            onGoTask(c)
+                        }
+                    }
                     items(taskConfigs, key = { it.id }) { config ->
                         TaskCard(
                             config = config,
                             isRunning = automationState.isRunning,
                             highlighted = config.id == highlightedId,
                             onEdit = { onEditTask(config.id) },
-                            onGo = {
-                                if (showRunWarning) {
-                                    pendingConfig = config
-                                } else {
-                                    onGoTask(config)
-                                }
-                            }
+                            onGo = { runOrWarn(config) },
+                            onReverseRun = { runOrWarn(config.swapped()) },
+                            onSaveReversed = { onSaveReversed(config) }
                         )
                     }
                 }
@@ -434,13 +497,16 @@ private data class ResultInfo(
     val message: String
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TaskCard(
     config: TaskConfig,
     isRunning: Boolean,
     highlighted: Boolean = false,
     onEdit: () -> Unit,
-    onGo: () -> Unit
+    onGo: () -> Unit,
+    onReverseRun: () -> Unit = {},
+    onSaveReversed: () -> Unit = {}
 ) {
     val borderWidth by animateDpAsState(
         targetValue = if (highlighted) 2.dp else 0.dp,
@@ -448,11 +514,47 @@ private fun TaskCard(
         label = "cardBorder"
     )
     val borderColor = MaterialTheme.colorScheme.primary
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Box {
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false }
+        ) {
+            DropdownMenuItem(
+                text = { Text("Reverse & run") },
+                leadingIcon = { Icon(Icons.Default.SwapVert, contentDescription = null) },
+                enabled = !isRunning,
+                onClick = {
+                    menuExpanded = false
+                    onReverseRun()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Save reversed copy") },
+                leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
+                onClick = {
+                    menuExpanded = false
+                    onSaveReversed()
+                }
+            )
+            DropdownMenuItem(
+                text = { Text("Edit") },
+                leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                onClick = {
+                    menuExpanded = false
+                    onEdit()
+                }
+            )
+        }
 
     Card(
-        onClick = onEdit,
         modifier = Modifier
             .fillMaxWidth()
+            .combinedClickable(
+                onClick = onEdit,
+                onLongClick = { menuExpanded = true }
+            )
             .then(
                 if (borderWidth > 0.dp)
                     Modifier.border(borderWidth, borderColor, RoundedCornerShape(12.dp))
@@ -524,5 +626,6 @@ private fun TaskCard(
                 )
             }
         }
+    }
     }
 }

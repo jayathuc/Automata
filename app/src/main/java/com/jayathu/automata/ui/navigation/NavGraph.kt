@@ -17,6 +17,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
 import com.jayathu.automata.data.model.TaskConfig
+import com.jayathu.automata.data.model.swapped
 import com.jayathu.automata.ui.MainViewModel
 import com.jayathu.automata.ui.screens.DashboardScreen
 import com.jayathu.automata.ui.screens.MapPickerScreen
@@ -50,6 +51,7 @@ fun AutomataNavGraph(
             val highlightTaskId = backStackEntry.savedStateHandle
                 .getStateFlow<Long?>("new_task_id", null)
                 .collectAsState()
+            val coroutineScope = rememberCoroutineScope()
 
             DashboardScreen(
                 taskConfigs = taskConfigs,
@@ -65,9 +67,20 @@ fun AutomataNavGraph(
                 onAddTask = { navController.navigate(Routes.NEW_TASK) },
                 onEditTask = { id -> navController.navigate(Routes.editTask(id)) },
                 onGoTask = { config -> viewModel.runAutomation(config) },
+                onSaveReversed = { config ->
+                    coroutineScope.launch {
+                        val reversed = config.swapped().copy(
+                            id = 0,
+                            name = "${config.name} (Reversed)"
+                        )
+                        val newId = viewModel.saveTaskConfigAndGetId(reversed)
+                        backStackEntry.savedStateHandle["new_task_id"] = newId
+                    }
+                },
                 onAbort = { viewModel.abortAutomation() },
                 onClearResult = { viewModel.clearResult() },
                 onEnableAccessibility = { viewModel.openAccessibilitySettings() },
+                onEnableNotificationAccess = { viewModel.openNotificationAccessSettings() },
                 onDumpUi = { viewModel.dumpCurrentUi() },
                 onSettingsClick = { navController.navigate(Routes.SETTINGS) }
             )

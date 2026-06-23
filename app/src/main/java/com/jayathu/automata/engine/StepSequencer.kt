@@ -44,6 +44,14 @@ class StepSequencer(
             _state.value = AutomationState.Running(step.name, index, steps.size)
             Log.i(TAG, "Step ${index + 1}/${steps.size}: ${step.name}")
 
+            // Fast-skip: if this step belongs to a soft-fail chain that has
+            // already failed, bypass it without running waitCondition/action.
+            if (step.softFailKey != null && context.failedSoftChains.contains(step.softFailKey)) {
+                Log.i(TAG, "Step ${step.name} fast-skipped: chain '${step.softFailKey}' already failed")
+                _state.value = AutomationState.StepComplete(step.name, index, steps.size)
+                continue
+            }
+
             if (step.delayBeforeMs > 0) {
                 delay(step.delayBeforeMs)
             }
@@ -63,12 +71,27 @@ class StepSequencer(
                     _state.value = AutomationState.StepComplete(step.name, index, steps.size)
                 }
                 is StepOutcome.Failed -> {
+                    if (step.softFailKey != null) {
+                        Log.w(TAG, "Step ${step.name} soft-failed (${step.softFailKey}): ${stepResult.reason}")
+                        context.failedSoftChains.add(step.softFailKey)
+                        context.collectedData[step.softFailKey] = stepResult.reason
+                        _state.value = AutomationState.StepComplete(step.name, index, steps.size)
+                        continue
+                    }
                     Log.e(TAG, "Step ${step.name} failed: ${stepResult.reason}")
                     _state.value = AutomationState.Error(step.name, stepResult.reason, false)
                     attemptBackOut()
                     return AutomationResult.Failed(step.name, stepResult.reason, context.collectedData)
                 }
                 is StepOutcome.TimedOut -> {
+                    if (step.softFailKey != null) {
+                        Log.w(TAG, "Step ${step.name} soft-timed-out (${step.softFailKey})")
+                        context.failedSoftChains.add(step.softFailKey)
+                        context.collectedData[step.softFailKey] =
+                            "Timed out after ${step.timeoutMs}ms at ${step.name}"
+                        _state.value = AutomationState.StepComplete(step.name, index, steps.size)
+                        continue
+                    }
                     Log.e(TAG, "Step ${step.name} timed out")
                     _state.value = AutomationState.Error(step.name, "Timed out waiting for UI", true)
                     attemptBackOut()

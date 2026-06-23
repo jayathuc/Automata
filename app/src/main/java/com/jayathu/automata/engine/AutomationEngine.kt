@@ -56,6 +56,15 @@ class AutomationEngine(private val service: AutomataAccessibilityService) {
         }
 
         /**
+         * Bring our own app (MainActivity) to the foreground. Preserves the
+         * existing task — the user returns to whatever screen they were on,
+         * with the accessibility-overlay pill still floating above it.
+         */
+        fun bringOwnAppToForeground(context: Context): Boolean {
+            return bringToForeground(context, context.packageName)
+        }
+
+        /**
          * Force-close an app by killing its background processes and clearing its task.
          * This ensures the app starts from its home screen on next launch.
          */

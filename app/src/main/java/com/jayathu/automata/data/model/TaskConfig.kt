@@ -16,7 +16,12 @@ data class TaskConfig(
     val roundTrip: Boolean = false
 )
 
+/** Same task with pickup/destination swapped. Keeps id/name — for ephemeral reverse-run. */
+fun TaskConfig.swapped(): TaskConfig =
+    copy(pickupAddress = destinationAddress, destinationAddress = pickupAddress)
+
 enum class DecisionMode {
     CHEAPEST,
-    FASTEST
+    FASTEST,
+    RACE
 }

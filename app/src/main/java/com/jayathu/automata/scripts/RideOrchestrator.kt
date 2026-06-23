@@ -8,10 +8,15 @@ import com.jayathu.automata.data.model.TaskConfig
 import com.jayathu.automata.engine.AutomationEngine
 import com.jayathu.automata.engine.AutomationStep
 import com.jayathu.automata.engine.StepResult
+import com.jayathu.automata.notification.RideNotificationListener
 import com.jayathu.automata.service.AutomataAccessibilityService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class OrchestratorResult(
     val pickMePrice: Double? = null,
@@ -32,6 +37,8 @@ class RideOrchestrator(
 
     companion object {
         private const val TAG = "RideOrchestrator"
+        private const val RACE_BUDGET_MS = 180_000L
+        private const val RACE_UBER_BOOKING_FAILED_KEY = "race_uber_booking_failed"
     }
 
     private val _result = MutableStateFlow(OrchestratorResult())
@@ -45,6 +52,12 @@ class RideOrchestrator(
      */
     fun buildSteps(config: TaskConfig): List<AutomationStep> {
         Log.i(TAG, "Building steps: enablePickMe=${config.enablePickMe}, enableUber=${config.enableUber}, mode=${config.decisionMode}")
+
+        // Race mode only makes sense when both apps are enabled — otherwise
+        // there's nothing to race against. Fall through to the single-app path.
+        if (config.decisionMode == DecisionMode.RACE && config.enablePickMe && config.enableUber) {
+            return buildRaceSteps(config)
+        }
 
         val steps = mutableListOf<AutomationStep>()
 
@@ -342,6 +355,12 @@ class RideOrchestrator(
                                 }
                             }
                         }
+                        // RACE never reaches here — buildSteps routes it to buildRaceSteps.
+                        // Treat it as CHEAPEST if it somehow does (defensive only).
+                        DecisionMode.RACE -> {
+                            if (pickMePrice <= uberPrice) Decision(RideApp.PICKME, "race fallback")
+                            else Decision(RideApp.UBER, "race fallback")
+                        }
                     }
                 }
                 pickMePrice != null -> {
@@ -381,6 +400,336 @@ class RideOrchestrator(
                 StepResult.SuccessWithData("winner_summary", "$winnerName ($reason)")
             } else {
                 StepResult.Failure("Could not determine prices from either app")
+            }
+        }
+    )
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Race mode
+    // ────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Race mode: book BOTH apps sequentially (PickMe first, Uber second), then
+     * watch for the first confirmation notification. Winner keeps the ride;
+     * loser's ride is auto-cancelled. On timeout, both are cancelled.
+     */
+    private fun buildRaceSteps(config: TaskConfig): List<AutomationStep> {
+        val steps = mutableListOf<AutomationStep>()
+
+        // Phase 0: Notification access is a hard prerequisite — fail before any
+        // booking taps if the listener isn't connected. Warm-up and force-close
+        // run AFTER the gate so we don't needlessly disturb the user's state
+        // when we'll just fail immediately.
+        steps.add(raceCheckNotificationAccess())
+
+        // Phase 0a: Arm the notification watcher BEFORE any booking happens.
+        // Drivers can accept a ride during the 15–30 s it takes to book the
+        // second app; that early confirmation must be preserved so the
+        // watcher picks it up instead of waiting 3 minutes for a fresh one.
+        steps.add(raceArmNotificationWatcher())
+
+        // Phase 0b/0c: warm up + force-close (reuse existing helpers).
+        steps.add(warmUpApps(config))
+        steps.add(forceCloseApps(config))
+
+        val pickup = config.pickupAddress
+
+        // Phase 1a: Book PickMe from home (no price read).
+        steps.addAll(
+            PickMeScript.buildBookingSteps(context, config.destinationAddress, config.rideType, pickup)
+        )
+        steps.add(returnToHome())
+
+        // Phase 1b: Book Uber from home (no price read). Wrapped so that if
+        // Uber's booking flow fails anywhere, the whole chain soft-fails and
+        // we redirect to cancel PickMe (which is already booked) instead of
+        // aborting and leaving PickMe active.
+        steps.addAll(
+            UberScript.buildBookingSteps(
+                context,
+                config.destinationAddress,
+                config.rideType,
+                pickup,
+                autoBypassSomeoneElse
+            ).map { it.copy(softFailKey = RACE_UBER_BOOKING_FAILED_KEY) }
+        )
+        steps.add(returnToHome())
+
+        // Phase 1c: Detect Uber booking failure and re-route the race to
+        // cancel PickMe. Without this, raceWatchStep would wait 180 s for an
+        // Uber notification that will never arrive, and PickMe would remain
+        // an active ride the user didn't actually want.
+        steps.add(raceHandleUberBookingFailure())
+
+        // Phase 1d: Bring Automata to the foreground so the user sees
+        // "Automation Running: Watch for first driver match" on the dashboard
+        // (with the floating pill on top) instead of a silent home screen.
+        steps.add(raceBringOurAppToForeground())
+
+        // Phase 2: Watch both apps' notifications, first-to-confirm wins.
+        steps.add(raceWatchStep())
+
+        // Phase 3: Gated cancel chains for loser (runs if loser == this app OR "BOTH").
+        steps.addAll(buildLoserCancelSteps(RideApp.PICKME, PickMeScript.buildCancelSteps(context)))
+        steps.addAll(buildLoserCancelSteps(RideApp.UBER, UberScript.buildCancelSteps(context)))
+
+        // Phase 4: Final outcome — if race timed out with no winner, fail.
+        steps.add(raceFinalOutcome())
+
+        // Phase 5: Land the user on the winner's app so they see their
+        // confirmed ride. Skipped automatically when there is no winner
+        // (race timeout / Uber booking failure).
+        steps.add(raceForegroundWinnerApp())
+
+        // Note: autoCloseApps is intentionally NOT honored in race mode —
+        // the whole point of race is to leave the user on the winner's
+        // ride-confirmed screen.
+
+        return steps
+    }
+
+    private fun raceCheckNotificationAccess() = AutomationStep(
+        name = "Check notification access",
+        waitCondition = { true },
+        timeoutMs = 8_000,
+        action = { _, _ ->
+            // System-level grant check — tells us whether the user has toggled
+            // "Notification access" ON in Settings. This is authoritative; the
+            // isConnected flag only flips true AFTER Android binds the service,
+            // which can lag several seconds after an app install/update/restart.
+            if (!RideNotificationListener.hasNotificationAccess(context)) {
+                Log.w(TAG, "[race] Notification access not granted in system settings")
+                return@AutomationStep StepResult.Failure("RACE_NOTIF_ACCESS_REQUIRED")
+            }
+
+            // Access granted. If the listener isn't bound yet, ask the system
+            // to rebind and poll briefly for the connection to come up.
+            if (RideNotificationListener.isConnected.value) {
+                return@AutomationStep StepResult.Success
+            }
+
+            Log.i(TAG, "[race] Access granted but listener not bound — requesting rebind")
+            RideNotificationListener.tryRebind(context)
+
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (RideNotificationListener.isConnected.value) {
+                    Log.i(TAG, "[race] Listener bound after rebind")
+                    return@AutomationStep StepResult.Success
+                }
+                delay(200)
+            }
+
+            // Access is granted in settings but the bind never came through.
+            // Proceeding would silently time out the race, so fail loudly —
+            // the user can toggle access off/on to force a rebind.
+            Log.w(TAG, "[race] Listener never bound after 5 s rebind window")
+            StepResult.Failure("RACE_NOTIF_LISTENER_NOT_BOUND")
+        }
+    )
+
+    /**
+     * Drops any leftover confirmation state (from a prior run or pre-existing
+     * notifications). Runs BEFORE any booking so that confirmations arriving
+     * during the booking phase are captured by the listener and seen by
+     * raceWatchStep, rather than wiped just before the wait begins.
+     */
+    private fun raceArmNotificationWatcher() = AutomationStep(
+        name = "Arm race notification watcher",
+        waitCondition = { true },
+        timeoutMs = 2_000,
+        delayAfterMs = 0,
+        action = { _, _ ->
+            // Drop in-memory state from a prior run.
+            RideNotificationListener.clearConfirmation()
+            // Dismiss any stale PickMe/Uber notifications still in the tray
+            // from a previous ride. Without this, the apps can bump or update
+            // an old "Booking confirmed" / "Pick up in N minutes" during our
+            // race window, re-firing onNotificationPosted with matching text
+            // and causing a false winner.
+            RideNotificationListener.clearActiveRideAppNotifications()
+            Log.i(TAG, "[race] Armed — listener will capture confirmations from this point onward")
+            StepResult.Success
+        }
+    )
+
+    /**
+     * Runs after Uber's (wrapped) booking chain. If Uber booking failed
+     * anywhere, PickMe is live and unwanted — mark PickMe as the loser so the
+     * existing PickMe cancel chain runs, and skip the race watch.
+     */
+    private fun raceHandleUberBookingFailure() = AutomationStep(
+        name = "Check Uber booking result",
+        waitCondition = { true },
+        timeoutMs = 2_000,
+        delayAfterMs = 0,
+        action = { _, ctx ->
+            val reason = ctx.collectedData[RACE_UBER_BOOKING_FAILED_KEY]
+            if (reason != null) {
+                Log.w(TAG, "[race] Uber booking failed (reason=$reason) — cancelling PickMe")
+                ctx.collectedData["loser"] = RideApp.PICKME.displayName
+                ctx.collectedData["decision_mode"] = DecisionMode.RACE.name
+                ctx.collectedData["decision_reason"] = "Uber booking failed"
+                _result.value = OrchestratorResult(error = "Uber booking failed: $reason")
+                onComparisonReady?.invoke(ctx.collectedData.toMap())
+            }
+            StepResult.Success
+        }
+    )
+
+    /**
+     * Bring our own app to the foreground so the user can see the race-in-
+     * progress UI (dashboard "Automation Running" card + floating pill).
+     * Skipped if Uber booking already failed — in that case we head straight
+     * into the PickMe cancel chain and foregrounding our app first would be a
+     * pointless flash before PickMe is brought forward for cancellation.
+     */
+    private fun raceBringOurAppToForeground() = AutomationStep(
+        name = "Show race progress",
+        waitCondition = { true },
+        timeoutMs = 3_000,
+        delayAfterMs = 500,
+        action = { _, ctx ->
+            if (ctx.collectedData[RACE_UBER_BOOKING_FAILED_KEY] != null) {
+                return@AutomationStep StepResult.Skip("Uber booking failed — skipping race UI")
+            }
+            val launched = AutomationEngine.bringOwnAppToForeground(context)
+            if (!launched) {
+                Log.w(TAG, "[race] Could not bring Automata to foreground — user will see home screen during race")
+            }
+            StepResult.Success
+        }
+    )
+
+    /**
+     * After the race resolves and the loser has been cancelled, bring the
+     * winner's app to the foreground so the user lands on their confirmed
+     * ride. No-op if there was no winner (race timeout / Uber booking
+     * failure) — those paths already surface errors to the user.
+     */
+    private fun raceForegroundWinnerApp() = AutomationStep(
+        name = "Open winning app",
+        waitCondition = { true },
+        timeoutMs = 3_000,
+        delayBeforeMs = 500,
+        action = { _, ctx ->
+            val winnerName = ctx.collectedData["winner"]
+                ?: return@AutomationStep StepResult.Skip("No winner to foreground")
+            val winner = when (winnerName) {
+                RideApp.PICKME.displayName -> RideApp.PICKME
+                RideApp.UBER.displayName -> RideApp.UBER
+                else -> return@AutomationStep StepResult.Skip("Unknown winner: $winnerName")
+            }
+            AutomationEngine.bringToForeground(context, winner.packageName)
+            Log.i(TAG, "[race] Brought ${winner.displayName} to foreground")
+            StepResult.Success
+        }
+    )
+
+    private fun raceWatchStep() = AutomationStep(
+        name = "Watch for first driver match",
+        waitCondition = { true },
+        timeoutMs = RACE_BUDGET_MS + 20_000L,
+        delayAfterMs = 0,
+        action = { _, ctx ->
+            // If Uber never got booked, there's no race — PickMe is already
+            // being cancelled by the loser chain; skip waiting for a
+            // notification that will never come.
+            if (ctx.collectedData[RACE_UBER_BOOKING_FAILED_KEY] != null) {
+                return@AutomationStep StepResult.Skip("Uber booking failed — no race to watch")
+            }
+            // Do NOT clear confirmation here — the watcher was armed before
+            // bookings began. If a driver already matched during the booking
+            // phase, _confirmation is already non-null and `.first()` below
+            // returns immediately. Clearing here would wipe that early winner.
+            Log.i(TAG, "[race] Watching for first driver match (budget=${RACE_BUDGET_MS}ms)")
+
+            val confirmation = withTimeoutOrNull(RACE_BUDGET_MS) {
+                RideNotificationListener.confirmation.filterNotNull().first()
+            }
+
+            if (confirmation == null) {
+                Log.w(TAG, "[race] Timed out — neither app matched a driver")
+                ctx.collectedData["race_timeout"] = "true"
+                ctx.collectedData["loser"] = "BOTH"
+                // Surface the result so the overlay can show "no match" state.
+                _result.value = OrchestratorResult(error = "No driver matched within budget")
+                onComparisonReady?.invoke(ctx.collectedData.toMap())
+                return@AutomationStep StepResult.Success
+            }
+
+            val winner = confirmation.app
+            val loser = if (winner == RideApp.PICKME) RideApp.UBER else RideApp.PICKME
+            Log.i(TAG, "[race] Winner: ${winner.displayName} — loser: ${loser.displayName}")
+            ctx.collectedData["winner"] = winner.displayName
+            ctx.collectedData["loser"] = loser.displayName
+            ctx.collectedData["decision_mode"] = DecisionMode.RACE.name
+            ctx.collectedData["decision_reason"] = "first driver match"
+            ctx.collectedData["winner_summary"] = "${winner.displayName} (first match)"
+            _result.value = OrchestratorResult(winner = winner)
+            onComparisonReady?.invoke(ctx.collectedData.toMap())
+            StepResult.SuccessWithData("winner", winner.displayName)
+        }
+    )
+
+    /**
+     * Gate cancel steps behind collectedData["loser"] — mirrors
+     * buildConditionalBookingSteps but on the loser side.
+     */
+    private fun buildLoserCancelSteps(
+        app: RideApp,
+        cancelSteps: List<AutomationStep>
+    ): List<AutomationStep> {
+        val skipWait = object { @Volatile var value = true }
+
+        val gateStep = AutomationStep(
+            name = "[${app.displayName}] Check loser",
+            waitCondition = { true },
+            timeoutMs = 2_000,
+            delayAfterMs = 0,
+            action = { _, ctx ->
+                val loser = ctx.collectedData["loser"]
+                val shouldCancel = (loser == app.displayName || loser == "BOTH")
+                skipWait.value = !shouldCancel
+                Log.i(TAG, "[${app.displayName}] Loser gate: loser='$loser', shouldCancel=$shouldCancel")
+                if (shouldCancel) StepResult.Success
+                else StepResult.Skip("Not the loser (loser=$loser)")
+            }
+        )
+
+        val wrapped = cancelSteps.map { step ->
+            AutomationStep(
+                name = "[${app.displayName}] ${step.name}",
+                waitCondition = { root ->
+                    if (skipWait.value) true else step.waitCondition(root)
+                },
+                timeoutMs = step.timeoutMs,
+                delayAfterMs = step.delayAfterMs,
+                delayBeforeMs = step.delayBeforeMs,
+                maxRetries = step.maxRetries,
+                action = { root, ctx ->
+                    val loser = ctx.collectedData["loser"]
+                    if (loser != app.displayName && loser != "BOTH") {
+                        StepResult.Skip("Not the loser (loser=$loser)")
+                    } else {
+                        step.action(root, ctx)
+                    }
+                }
+            )
+        }
+        return listOf(gateStep) + wrapped
+    }
+
+    private fun raceFinalOutcome() = AutomationStep(
+        name = "Finalize race outcome",
+        waitCondition = { true },
+        timeoutMs = 2_000,
+        action = { _, ctx ->
+            val uberReason = ctx.collectedData[RACE_UBER_BOOKING_FAILED_KEY]
+            when {
+                uberReason != null -> StepResult.Failure("RACE_UBER_BOOKING_FAILED:$uberReason")
+                ctx.collectedData["race_timeout"] == "true" -> StepResult.Failure("RACE_NO_MATCH")
+                else -> StepResult.Success
             }
         }
     )

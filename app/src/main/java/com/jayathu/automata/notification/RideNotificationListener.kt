@@ -1,5 +1,9 @@
 package com.jayathu.automata.notification
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -27,36 +31,116 @@ class RideNotificationListener : NotificationListenerService() {
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
+        // Live reference to the bound service, used by clearActiveRideAppNotifications()
+        // to dismiss stale notifications via cancelNotification(key). Only set while
+        // the system has the listener bound — null otherwise.
+        @Volatile
+        private var instance: RideNotificationListener? = null
+
         fun clearConfirmation() {
             _confirmation.value = null
         }
 
-        // Keywords that indicate a ride has been confirmed
+        /**
+         * Dismiss any currently-posted notifications from PickMe and Uber.
+         * Called at race arm time to prevent two false-positive classes:
+         *   1. An old "Booking confirmed" / "Pick up in N min" from a prior
+         *      ride still in the tray being updated mid-race — the update
+         *      re-fires onNotificationPosted with stale-but-matching text.
+         *   2. Leftover state that might be replayed if the listener rebinds
+         *      during the race (shouldn't normally happen, but belt+braces).
+         * After this runs, any matching onNotificationPosted must be a fresh
+         * notification reflecting an actual current ride.
+         */
+        fun clearActiveRideAppNotifications() {
+            val svc = instance
+            if (svc == null) {
+                Log.w(TAG, "Cannot clear active notifications — listener not bound")
+                return
+            }
+            try {
+                val active = svc.activeNotifications ?: return
+                var cleared = 0
+                for (sbn in active) {
+                    if (sbn.packageName == RideApp.PICKME.packageName ||
+                        sbn.packageName == RideApp.UBER.packageName
+                    ) {
+                        svc.cancelNotification(sbn.key)
+                        cleared++
+                    }
+                }
+                if (cleared > 0) {
+                    Log.i(TAG, "Cleared $cleared stale ride-app notification(s)")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to clear active ride-app notifications: ${e.message}")
+            }
+        }
+
+        /**
+         * Checks the system-level grant for notification access. Unlike
+         * [isConnected] (which only flips true after Android binds the service),
+         * this returns true the moment the user toggles access on in Settings —
+         * even before the bind happens.
+         */
+        fun hasNotificationAccess(context: Context): Boolean {
+            val flat = Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            ) ?: return false
+            val myPackage = context.packageName
+            return flat.split(":").any { entry ->
+                ComponentName.unflattenFromString(entry)?.packageName == myPackage
+            }
+        }
+
+        /**
+         * Ask the system to re-bind the listener. Useful when access is granted
+         * but the service hasn't been bound yet (fresh install, update,
+         * force-stop, process death).
+         */
+        fun tryRebind(context: Context) {
+            try {
+                requestRebind(ComponentName(context, RideNotificationListener::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "requestRebind failed: ${e.message}")
+            }
+        }
+
+        /** Deep-link to the system "Notification access" settings screen. */
+        fun openNotificationAccessSettings(context: Context) {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+
+        // Keywords that indicate a ride has been confirmed.
+        // Matched case-insensitively against "$title $text" in onNotificationPosted.
         private val PICKME_CONFIRM_KEYWORDS = listOf(
-            "driver is on the way",
-            "ride confirmed",
-            "your driver",
-            "arriving",
-            "is heading to you"
+            "booking confirmed", // title "Booking confirmed" / text "your booking has been confirmed ..."
+            "driver nearby"      // alt confirmation notification — title "Driver Nearby"
         )
 
         private val UBER_CONFIRM_KEYWORDS = listOf(
-            "driver is on the way",
-            "ride confirmed",
-            "your driver",
-            "arriving",
-            "is heading your way"
+            // "Pick up in 3 minutes" (number varies with driver distance).
+            // The separate "Use pin NNNN" notification won't match.
+            "pick up in",
+            // Backup signal — fires when the driver starts moving toward pickup.
+            "your driver is on the way"
         )
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        instance = this
         _isConnected.value = true
         Log.i(TAG, "Notification listener connected")
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        instance = null
         _isConnected.value = false
         Log.i(TAG, "Notification listener disconnected")
     }
@@ -84,13 +168,21 @@ class RideNotificationListener : NotificationListenerService() {
         }
 
         if (keywords.any { fullText.contains(it) }) {
-            Log.i(TAG, "Ride confirmation detected from ${app.displayName}!")
-            _confirmation.value = RideConfirmation(
+            val newConfirmation = RideConfirmation(
                 app = app,
                 driverName = extractDriverName(title, text),
                 vehicleInfo = null,
                 rawText = "$title: $text"
             )
+            // compareAndSet ensures only the FIRST confirmation wins the race.
+            // Without this, two apps confirming within milliseconds of each
+            // other would have the later write clobber the earlier one — the
+            // opposite of what race mode wants.
+            if (_confirmation.compareAndSet(null, newConfirmation)) {
+                Log.i(TAG, "Ride confirmation detected from ${app.displayName}!")
+            } else {
+                Log.i(TAG, "Ignoring ${app.displayName} notification — another app already won the race")
+            }
         }
     }
 

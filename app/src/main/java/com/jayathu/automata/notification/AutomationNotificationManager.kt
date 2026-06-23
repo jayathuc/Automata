@@ -72,18 +72,15 @@ class AutomationNotificationManager(private val context: Context) {
             is AutomationState.Running -> show(
                 "Running: ${state.stepName}",
                 "Step ${state.stepIndex + 1} of ${state.totalSteps}",
-                ongoing = true,
                 progress = Pair(state.stepIndex, state.totalSteps)
             )
             is AutomationState.WaitingForUI -> show(
                 "Waiting: ${state.stepName}",
-                "Looking for UI elements...",
-                ongoing = true
+                "Looking for UI elements..."
             )
             is AutomationState.StepComplete -> show(
                 "Completed: ${state.stepName}",
                 "Step ${state.stepIndex + 1} of ${state.totalSteps} done",
-                ongoing = true,
                 progress = Pair(state.stepIndex + 1, state.totalSteps)
             )
             is AutomationState.Error -> {
@@ -109,10 +106,17 @@ class AutomationNotificationManager(private val context: Context) {
         }
     }
 
+    /**
+     * Posts the progress notification. Intentionally NOT `setOngoing(true)` —
+     * an ongoing flag would let a stuck notification (process death, missed
+     * dismiss, etc.) sit in the tray permanently with no way for the user to
+     * swipe it away. Without the flag the user can always recover manually,
+     * and live updates re-post under the same ID so this stays "live" during
+     * automation regardless.
+     */
     private fun show(
         title: String,
         text: String,
-        ongoing: Boolean,
         progress: Pair<Int, Int>? = null
     ) {
         val pendingIntent = PendingIntent.getActivity(
@@ -127,8 +131,8 @@ class AutomationNotificationManager(private val context: Context) {
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(pendingIntent)
-            .setOngoing(ongoing)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
 
         if (progress != null) {
             builder.setProgress(progress.second, progress.first, false)

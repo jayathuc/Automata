@@ -32,6 +32,7 @@ class MainActivity : ComponentActivity() {
                 val navController = rememberNavController()
                 val viewModel: MainViewModel = viewModel()
                 viewModel.checkAccessibility()
+                viewModel.checkNotificationAccess()
                 AutomataNavGraph(
                     navController = navController,
                     viewModel = viewModel

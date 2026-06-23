@@ -162,6 +162,58 @@ object ErrorMapper {
             )
         }
 
+        // Race mode: notification access is required to detect the winner.
+        if (reason.startsWith("RACE_NOTIF_ACCESS_REQUIRED")) {
+            return Pair(
+                "Notification access is needed for Race mode.",
+                "Enable notification access for Automata in Settings > Notifications, then try again."
+            )
+        }
+
+        // Race mode: access is granted but the listener isn't bound. Toggling
+        // access off/on in system settings forces the system to rebind.
+        if (reason.startsWith("RACE_NOTIF_LISTENER_NOT_BOUND")) {
+            return Pair(
+                "Notification listener didn't start in time.",
+                "Open Settings > Notifications > Notification access, turn Automata OFF and ON again, then retry."
+            )
+        }
+
+        // Race mode: Uber's booking flow failed (timeout / screen error) after
+        // PickMe had already been booked. The orchestrator has re-routed the
+        // loser-cancel chain to PickMe so the user isn't left with an
+        // unintended ride.
+        if (reason.startsWith("RACE_UBER_BOOKING_FAILED")) {
+            return Pair(
+                "Uber booking failed — cancelled PickMe.",
+                "Uber didn't complete its booking flow, so we cancelled PickMe to avoid an unintended ride. If PickMe may still be active, open PickMe and cancel manually."
+            )
+        }
+
+        // Race mode: neither app matched a driver within the time budget.
+        if (reason.startsWith("RACE_NO_MATCH")) {
+            return Pair(
+                "No driver was matched within 3 minutes.",
+                "Both bookings were cancelled. Try again, or switch to Cheapest/Shortest ETA mode."
+            )
+        }
+
+        // Race mode: loser's PickMe ride could not be cancelled automatically.
+        if (reason.startsWith("RACE_CANCEL_FAILED_PICKME")) {
+            return Pair(
+                "Open PickMe now — a request may be active.",
+                "We couldn't confirm cancellation on PickMe. Open PickMe immediately and cancel any active ride to avoid being charged."
+            )
+        }
+
+        // Race mode: loser's Uber ride could not be cancelled automatically.
+        if (reason.startsWith("RACE_CANCEL_FAILED_UBER")) {
+            return Pair(
+                "Open Uber now — a request may be active.",
+                "We couldn't confirm cancellation on Uber. Open Uber immediately and cancel any active ride to avoid being charged."
+            )
+        }
+
         // Price reading failures
         if (reason.contains("Could not determine prices", true) || reason.contains("No price found", true)) {
             return Pair(
