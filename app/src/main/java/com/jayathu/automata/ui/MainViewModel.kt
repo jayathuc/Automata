@@ -460,6 +460,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Persist a new top-to-bottom ordering for the entire task list. Called by
+     * the dashboard when the user releases a drag-reorder gesture.
+     */
+    fun reorderTasks(orderedTop: List<TaskConfig>) {
+        viewModelScope.launch {
+            repository.reorderTaskConfigs(orderedTop)
+        }
+    }
+
     fun addSavedLocation(location: SavedLocation) {
         viewModelScope.launch {
             repository.saveSavedLocation(location)

@@ -13,7 +13,10 @@ data class TaskConfig(
     val enablePickMe: Boolean = true,
     val enableUber: Boolean = true,
     val decisionMode: DecisionMode = DecisionMode.CHEAPEST,
-    val roundTrip: Boolean = false
+    val roundTrip: Boolean = false,
+    // Lower value = higher in the list. New tasks get currentMin - 1 so they
+    // appear at the top. Reorder operations renumber everything contiguously.
+    val sortOrder: Int = 0
 )
 
 /** Same task with pickup/destination swapped. Keeps id/name — for ephemeral reverse-run. */

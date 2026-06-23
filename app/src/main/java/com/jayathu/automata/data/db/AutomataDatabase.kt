@@ -11,7 +11,7 @@ import com.jayathu.automata.data.model.TaskConfig
 
 @Database(
     entities = [TaskConfig::class, SavedLocation::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AutomataDatabase : RoomDatabase() {
@@ -28,13 +28,23 @@ abstract class AutomataDatabase : RoomDatabase() {
             }
         }
 
+        // Adds sortOrder for manual reordering. Seeds existing rows with -id so
+        // that ORDER BY sortOrder ASC reproduces the previous "newest first"
+        // ordering (highest id → most negative sortOrder → top of list).
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE task_configs ADD COLUMN sortOrder INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE task_configs SET sortOrder = -id")
+            }
+        }
+
         fun getInstance(context: Context): AutomataDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AutomataDatabase::class.java,
                     "automata_db"
-                ).addMigrations(MIGRATION_1_2)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build().also { INSTANCE = it }
             }
         }

@@ -77,6 +77,7 @@ fun AutomataNavGraph(
                         backStackEntry.savedStateHandle["new_task_id"] = newId
                     }
                 },
+                onReorderTasks = { ordered -> viewModel.reorderTasks(ordered) },
                 onAbort = { viewModel.abortAutomation() },
                 onClearResult = { viewModel.clearResult() },
                 onEnableAccessibility = { viewModel.openAccessibilitySettings() },
