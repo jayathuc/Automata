@@ -22,6 +22,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_SHOW_RUN_WARNING = "show_run_warning"
         private const val KEY_MAP_PROVIDER = "map_provider"
         private const val KEY_GOOGLE_MAPS_API_KEY = "google_maps_api_key"
+        private const val KEY_HAS_SEEN_ONBOARDING = "has_seen_onboarding"
     }
 
     private val prefs: SharedPreferences =
@@ -86,4 +87,8 @@ class PreferencesManager(context: Context) {
             RideApp.PICKME
         }
         set(value) = prefs.edit().putString(KEY_PREFERRED_APP, value.name).apply()
+
+    var hasSeenOnboarding: Boolean
+        get() = prefs.getBoolean(KEY_HAS_SEEN_ONBOARDING, false)
+        set(value) = prefs.edit().putBoolean(KEY_HAS_SEEN_ONBOARDING, value).apply()
 }

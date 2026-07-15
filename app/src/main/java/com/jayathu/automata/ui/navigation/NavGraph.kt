@@ -21,17 +21,20 @@ import com.jayathu.automata.data.model.swapped
 import com.jayathu.automata.ui.MainViewModel
 import com.jayathu.automata.ui.screens.DashboardScreen
 import com.jayathu.automata.ui.screens.MapPickerScreen
+import com.jayathu.automata.ui.screens.OnboardingScreen
 import com.jayathu.automata.ui.screens.SettingsScreen
 import com.jayathu.automata.ui.screens.TaskConfigScreen
 import kotlinx.coroutines.launch
 
 object Routes {
+    const val ONBOARDING = "onboarding?fromSettings={fromSettings}"
     const val DASHBOARD = "dashboard"
     const val NEW_TASK = "task/new"
     const val EDIT_TASK = "task/edit/{taskId}"
     const val SETTINGS = "settings"
     const val MAP_PICKER = "map_picker/{fieldKey}"
 
+    fun onboarding(fromSettings: Boolean) = "onboarding?fromSettings=$fromSettings"
     fun editTask(taskId: Long) = "task/edit/$taskId"
     fun mapPicker(fieldKey: String) = "map_picker/$fieldKey"
 }
@@ -41,7 +44,47 @@ fun AutomataNavGraph(
     navController: NavHostController,
     viewModel: MainViewModel
 ) {
-    NavHost(navController = navController, startDestination = Routes.DASHBOARD) {
+    // Show the onboarding guide on first launch only; afterwards go straight
+    // to the dashboard. The flag is read once at ViewModel construction.
+    val startDestination = if (viewModel.hasSeenOnboarding)
+        Routes.DASHBOARD
+    else
+        Routes.onboarding(fromSettings = false)
+
+    NavHost(navController = navController, startDestination = startDestination) {
+        composable(
+            route = Routes.ONBOARDING,
+            arguments = listOf(
+                navArgument("fromSettings") {
+                    type = NavType.BoolType
+                    defaultValue = false
+                }
+            )
+        ) { backStackEntry ->
+            val fromSettings = backStackEntry.arguments?.getBoolean("fromSettings") ?: false
+            OnboardingScreen(
+                finishLabel = if (fromSettings) "Done" else "Get started",
+                onSkip = if (fromSettings) null else {
+                    {
+                        viewModel.markOnboardingSeen()
+                        navController.navigate(Routes.DASHBOARD) {
+                            popUpTo(startDestination) { inclusive = true }
+                        }
+                    }
+                },
+                onFinish = {
+                    if (fromSettings) {
+                        navController.popBackStack()
+                    } else {
+                        viewModel.markOnboardingSeen()
+                        navController.navigate(Routes.DASHBOARD) {
+                            popUpTo(startDestination) { inclusive = true }
+                        }
+                    }
+                }
+            )
+        }
+
         composable(Routes.DASHBOARD) { backStackEntry ->
             val taskConfigs by viewModel.taskConfigs.collectAsState()
             val automationState by viewModel.automationState.collectAsState()
@@ -244,7 +287,6 @@ fun AutomataNavGraph(
         }
 
         composable(Routes.SETTINGS) {
-            val savedLocations by viewModel.savedLocations.collectAsState()
             val autoEnableLocation by viewModel.autoEnableLocation.collectAsState()
             val debugMode by viewModel.debugMode.collectAsState()
             val autoBypassSomeoneElse by viewModel.autoBypassSomeoneElse.collectAsState()
@@ -257,7 +299,6 @@ fun AutomataNavGraph(
             val mapProvider by viewModel.mapProvider.collectAsState()
             val googleMapsApiKey by viewModel.googleMapsApiKey.collectAsState()
             SettingsScreen(
-                savedLocations = savedLocations,
                 autoEnableLocation = autoEnableLocation,
                 debugMode = debugMode,
                 autoBypassSomeoneElse = autoBypassSomeoneElse,
@@ -280,8 +321,7 @@ fun AutomataNavGraph(
                 onPreferredAppChange = { viewModel.setPreferredApp(it) },
                 onMapProviderChange = { viewModel.setMapProvider(it) },
                 onGoogleMapsApiKeyChange = { viewModel.setGoogleMapsApiKey(it) },
-                onAddLocation = { viewModel.addSavedLocation(it) },
-                onDeleteLocation = { viewModel.deleteSavedLocation(it) },
+                onOpenGuide = { navController.navigate(Routes.onboarding(fromSettings = true)) },
                 onBack = { navController.popBackStack() }
             )
         }

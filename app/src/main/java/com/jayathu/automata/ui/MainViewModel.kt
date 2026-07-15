@@ -90,6 +90,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _googleMapsApiKey = MutableStateFlow("")
     val googleMapsApiKey: StateFlow<String> = _googleMapsApiKey.asStateFlow()
 
+    // First-launch gate for the onboarding guide. Read once at construction
+    // so the nav graph can pick the start destination synchronously.
+    val hasSeenOnboarding: Boolean = preferencesManager.hasSeenOnboarding
+
     private var controlOverlay: AutomationControlOverlay? = null
     @Volatile private var isAborting = false
 
@@ -151,6 +155,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setGoogleMapsApiKey(key: String) {
         preferencesManager.googleMapsApiKey = key
         _googleMapsApiKey.value = key
+    }
+
+    /** Persist that the user has finished (or skipped) the onboarding guide. */
+    fun markOnboardingSeen() {
+        preferencesManager.hasSeenOnboarding = true
     }
 
     val taskConfigs: StateFlow<List<TaskConfig>> = repository.getAllTaskConfigs()
