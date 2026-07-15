@@ -28,6 +28,14 @@ class RideNotificationListener : NotificationListenerService() {
         private val _confirmation = MutableStateFlow<RideConfirmation?>(null)
         val confirmation: StateFlow<RideConfirmation?> = _confirmation.asStateFlow()
 
+        // Fires when PickMe posts a "no vehicle found" notification (e.g.
+        // "Sorry, we are unable to find a vehicle. Please try another
+        // vehicle option or call 1331"). Race mode watches this and re-taps
+        // the search button in PickMe so the search continues instead of
+        // dying at the "delay due to high demand" screen.
+        private val _pickMeNoVehicle = MutableStateFlow<String?>(null)
+        val pickMeNoVehicle: StateFlow<String?> = _pickMeNoVehicle.asStateFlow()
+
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
@@ -39,6 +47,10 @@ class RideNotificationListener : NotificationListenerService() {
 
         fun clearConfirmation() {
             _confirmation.value = null
+        }
+
+        fun clearPickMeNoVehicle() {
+            _pickMeNoVehicle.value = null
         }
 
         /**
@@ -122,6 +134,15 @@ class RideNotificationListener : NotificationListenerService() {
             "driver nearby"      // alt confirmation notification — title "Driver Nearby"
         )
 
+        // Keywords that indicate PickMe failed to find a driver and the user
+        // needs to re-search. Matched against "$title $text" lowercase.
+        private val PICKME_NO_VEHICLE_KEYWORDS = listOf(
+            "could not find a vehicle",
+            "unable to find a vehicle",
+            "no vehicles available",
+            "try another vehicle"
+        )
+
         private val UBER_CONFIRM_KEYWORDS = listOf(
             // "Pick up in 3 minutes" (number varies with driver distance).
             // The separate "Use pin NNNN" notification won't match.
@@ -161,6 +182,17 @@ class RideNotificationListener : NotificationListenerService() {
         val fullText = "$title $text".lowercase()
 
         SecureLog.verbose(TAG, "Notification from ${app.displayName}: title=$title, text=$text")
+
+        // PickMe-only: check for "no vehicle" notification first. This
+        // shouldn't clash with confirmation keywords, but ordering makes it
+        // explicit that a no-vehicle post never counts as a confirmation.
+        if (app == RideApp.PICKME &&
+            PICKME_NO_VEHICLE_KEYWORDS.any { fullText.contains(it) }
+        ) {
+            Log.i(TAG, "PickMe 'no vehicle' notification detected — signalling retry")
+            _pickMeNoVehicle.value = "$title: $text"
+            return
+        }
 
         val keywords = when (app) {
             RideApp.PICKME -> PICKME_CONFIRM_KEYWORDS

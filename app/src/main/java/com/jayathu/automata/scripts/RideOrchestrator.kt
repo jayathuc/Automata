@@ -5,8 +5,11 @@ import android.util.Log
 import com.jayathu.automata.data.model.DecisionMode
 import com.jayathu.automata.data.model.RideApp
 import com.jayathu.automata.data.model.TaskConfig
+import com.jayathu.automata.engine.ActionExecutor
 import com.jayathu.automata.engine.AutomationEngine
 import com.jayathu.automata.engine.AutomationStep
+import com.jayathu.automata.engine.NodeFinder
+import com.jayathu.automata.engine.ScreenReader
 import com.jayathu.automata.engine.StepResult
 import com.jayathu.automata.notification.RideNotificationListener
 import com.jayathu.automata.service.AutomataAccessibilityService
@@ -14,9 +17,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
 
 data class OrchestratorResult(
     val pickMePrice: Double? = null,
@@ -542,6 +542,7 @@ class RideOrchestrator(
         action = { _, _ ->
             // Drop in-memory state from a prior run.
             RideNotificationListener.clearConfirmation()
+            RideNotificationListener.clearPickMeNoVehicle()
             // Dismiss any stale PickMe/Uber notifications still in the tray
             // from a previous ride. Without this, the apps can bump or update
             // an old "Booking confirmed" / "Pick up in N minutes" during our
@@ -565,14 +566,34 @@ class RideOrchestrator(
         delayAfterMs = 0,
         action = { _, ctx ->
             val reason = ctx.collectedData[RACE_UBER_BOOKING_FAILED_KEY]
-            if (reason != null) {
-                Log.w(TAG, "[race] Uber booking failed (reason=$reason) — cancelling PickMe")
-                ctx.collectedData["loser"] = RideApp.PICKME.displayName
+                ?: return@AutomationStep StepResult.Success
+
+            // If PickMe has already confirmed a driver during Uber's booking
+            // (fast PickMe accept + slow Uber failure), PickMe wins the race —
+            // do NOT cancel PickMe. Set winner/loser accordingly and route
+            // downstream (raceForegroundWinnerApp, notification) as if the
+            // race resolved normally.
+            val confirmation = RideNotificationListener.confirmation.value
+            if (confirmation != null && confirmation.app == RideApp.PICKME) {
+                Log.i(TAG, "[race] Uber booking failed but PickMe already confirmed — PickMe wins")
+                ctx.collectedData["winner"] = RideApp.PICKME.displayName
+                ctx.collectedData["loser"] = RideApp.UBER.displayName
                 ctx.collectedData["decision_mode"] = DecisionMode.RACE.name
-                ctx.collectedData["decision_reason"] = "Uber booking failed"
-                _result.value = OrchestratorResult(error = "Uber booking failed: $reason")
+                ctx.collectedData["decision_reason"] = "PickMe confirmed first"
+                ctx.collectedData["winner_summary"] = "${RideApp.PICKME.displayName} (first match)"
+                _result.value = OrchestratorResult(winner = RideApp.PICKME)
                 onComparisonReady?.invoke(ctx.collectedData.toMap())
+                return@AutomationStep StepResult.Success
             }
+
+            // No PickMe confirmation — Uber's failure is a genuine race
+            // failure. PickMe is stranded; cancel it.
+            Log.w(TAG, "[race] Uber booking failed (reason=$reason) — cancelling PickMe")
+            ctx.collectedData["loser"] = RideApp.PICKME.displayName
+            ctx.collectedData["decision_mode"] = DecisionMode.RACE.name
+            ctx.collectedData["decision_reason"] = "Uber booking failed"
+            _result.value = OrchestratorResult(error = "Uber booking failed: $reason")
+            onComparisonReady?.invoke(ctx.collectedData.toMap())
             StepResult.Success
         }
     )
@@ -640,37 +661,109 @@ class RideOrchestrator(
             }
             // Do NOT clear confirmation here — the watcher was armed before
             // bookings began. If a driver already matched during the booking
-            // phase, _confirmation is already non-null and `.first()` below
-            // returns immediately. Clearing here would wipe that early winner.
+            // phase, _confirmation is already non-null and the check below
+            // fires immediately on the first iteration.
             Log.i(TAG, "[race] Watching for first driver match (budget=${RACE_BUDGET_MS}ms)")
 
-            val confirmation = withTimeoutOrNull(RACE_BUDGET_MS) {
-                RideNotificationListener.confirmation.filterNotNull().first()
+            // Poll both flows: a confirmation from either app wins the race,
+            // and a PickMe "no vehicle found" notification triggers an inline
+            // re-tap of the search button in PickMe so the search continues.
+            // We can't use a single filterNotNull().first() any more because
+            // we have two independent signals to observe.
+            val deadline = System.currentTimeMillis() + RACE_BUDGET_MS
+            while (System.currentTimeMillis() < deadline) {
+                val confirmation = RideNotificationListener.confirmation.value
+                if (confirmation != null) {
+                    val winner = confirmation.app
+                    val loser = if (winner == RideApp.PICKME) RideApp.UBER else RideApp.PICKME
+                    Log.i(TAG, "[race] Winner: ${winner.displayName} — loser: ${loser.displayName}")
+                    ctx.collectedData["winner"] = winner.displayName
+                    ctx.collectedData["loser"] = loser.displayName
+                    ctx.collectedData["decision_mode"] = DecisionMode.RACE.name
+                    ctx.collectedData["decision_reason"] = "first driver match"
+                    ctx.collectedData["winner_summary"] = "${winner.displayName} (first match)"
+                    _result.value = OrchestratorResult(winner = winner)
+                    onComparisonReady?.invoke(ctx.collectedData.toMap())
+                    return@AutomationStep StepResult.SuccessWithData("winner", winner.displayName)
+                }
+
+                val noVehicleMsg = RideNotificationListener.pickMeNoVehicle.value
+                if (noVehicleMsg != null) {
+                    Log.w(TAG, "[race] PickMe no-vehicle: '$noVehicleMsg' — re-tapping search")
+                    // Clear FIRST so a fresh notification during retry is
+                    // observed on the next iteration instead of racing us.
+                    RideNotificationListener.clearPickMeNoVehicle()
+                    retrySearchInPickMe()
+                }
+
+                delay(500)
             }
 
-            if (confirmation == null) {
-                Log.w(TAG, "[race] Timed out — neither app matched a driver")
-                ctx.collectedData["race_timeout"] = "true"
-                ctx.collectedData["loser"] = "BOTH"
-                // Surface the result so the overlay can show "no match" state.
-                _result.value = OrchestratorResult(error = "No driver matched within budget")
-                onComparisonReady?.invoke(ctx.collectedData.toMap())
-                return@AutomationStep StepResult.Success
-            }
-
-            val winner = confirmation.app
-            val loser = if (winner == RideApp.PICKME) RideApp.UBER else RideApp.PICKME
-            Log.i(TAG, "[race] Winner: ${winner.displayName} — loser: ${loser.displayName}")
-            ctx.collectedData["winner"] = winner.displayName
-            ctx.collectedData["loser"] = loser.displayName
-            ctx.collectedData["decision_mode"] = DecisionMode.RACE.name
-            ctx.collectedData["decision_reason"] = "first driver match"
-            ctx.collectedData["winner_summary"] = "${winner.displayName} (first match)"
-            _result.value = OrchestratorResult(winner = winner)
+            Log.w(TAG, "[race] Timed out — neither app matched a driver")
+            ctx.collectedData["race_timeout"] = "true"
+            ctx.collectedData["loser"] = "BOTH"
+            _result.value = OrchestratorResult(error = "No driver matched within budget")
             onComparisonReady?.invoke(ctx.collectedData.toMap())
-            StepResult.SuccessWithData("winner", winner.displayName)
+            StepResult.Success
         }
     )
+
+    /**
+     * Foreground PickMe and tap the retry-search button after a "no vehicle
+     * found" notification. The exact button label varies with PickMe's UI
+     * state (delay-due-to-high-demand vs. hard failure vs. dismissed toast),
+     * so we try several candidates and log which one hits. Leaves PickMe in
+     * the foreground — the floating pill overlay stays visible on top so the
+     * user still sees the race is in progress.
+     */
+    private suspend fun retrySearchInPickMe() {
+        val service = AutomataAccessibilityService.instance.value ?: return
+        AutomationEngine.bringToForeground(context, RideApp.PICKME.packageName)
+        delay(2000)
+
+        val root = service.getRootNode()
+        if (root == null) {
+            Log.w(TAG, "[race] No root node — cannot re-tap PickMe search")
+            return
+        }
+
+        val candidates = listOf(
+            "Search again",
+            "Try again",
+            "Retry",
+            "Search",
+            "Continue searching",
+            "OK"
+        )
+
+        // Accessibility first — cheapest and most accurate when it works.
+        for (label in candidates) {
+            val node = NodeFinder.findByText(root, label, exact = true)
+                ?: NodeFinder.findByText(root, label)
+            if (node != null && ActionExecutor.click(node)) {
+                Log.i(TAG, "[race] Tapped PickMe '$label' via accessibility")
+                return
+            }
+        }
+
+        // OCR fallback — needed for Flutter-based PickMe surfaces where the
+        // accessibility tree is often empty of text.
+        val ocr = ScreenReader.captureAndRead(service)
+        if (ocr != null) {
+            for (label in candidates) {
+                val blocks = ScreenReader.findTextBlocks(ocr, label)
+                if (blocks.isNotEmpty() && blocks.first().bounds != null) {
+                    val b = blocks.first().bounds!!
+                    Log.i(TAG, "[race] Tapped PickMe '$label' via OCR at (${b.centerX()}, ${b.centerY()})")
+                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                    return
+                }
+            }
+            Log.w(TAG, "[race] No known retry button on PickMe screen. OCR head: ${ocr.fullText.take(200)}")
+        } else {
+            Log.w(TAG, "[race] No OCR result — cannot locate PickMe retry button")
+        }
+    }
 
     /**
      * Gate cancel steps behind collectedData["loser"] — mirrors
@@ -697,6 +790,11 @@ class RideOrchestrator(
             }
         )
 
+        // Soft-fail key ensures a failed cancel step doesn't abort the entire
+        // race — the sequencer marks the chain failed, skips the rest of the
+        // cancel steps, and lets raceFinalOutcome + raceForegroundWinnerApp
+        // still run so the user reliably lands on the winner's ride screen.
+        val softFailKey = "RACE_LOSER_CANCEL_FAILED_${app.displayName}"
         val wrapped = cancelSteps.map { step ->
             AutomationStep(
                 name = "[${app.displayName}] ${step.name}",
@@ -707,6 +805,7 @@ class RideOrchestrator(
                 delayAfterMs = step.delayAfterMs,
                 delayBeforeMs = step.delayBeforeMs,
                 maxRetries = step.maxRetries,
+                softFailKey = softFailKey,
                 action = { root, ctx ->
                     val loser = ctx.collectedData["loser"]
                     if (loser != app.displayName && loser != "BOTH") {
@@ -726,7 +825,12 @@ class RideOrchestrator(
         timeoutMs = 2_000,
         action = { _, ctx ->
             val uberReason = ctx.collectedData[RACE_UBER_BOOKING_FAILED_KEY]
+            val winner = ctx.collectedData["winner"]
             when {
+                // Uber failed AND PickMe confirmed → PickMe wins, not a race
+                // failure. raceHandleUberBookingFailure set winner=PickMe in
+                // that branch specifically to make this call correct.
+                winner != null -> StepResult.Success
                 uberReason != null -> StepResult.Failure("RACE_UBER_BOOKING_FAILED:$uberReason")
                 ctx.collectedData["race_timeout"] == "true" -> StepResult.Failure("RACE_NO_MATCH")
                 else -> StepResult.Success

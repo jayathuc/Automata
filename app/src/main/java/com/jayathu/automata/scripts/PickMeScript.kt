@@ -1567,40 +1567,79 @@ object PickMeScript {
     private fun cancelPreAccept() = ifCancelState("pre", AutomationStep(
         name = "Tap PickMe 'Cancel'",
         waitCondition = { root -> root.packageName?.toString() == PACKAGE },
-        timeoutMs = 8_000,
+        timeoutMs = 10_000,
         delayAfterMs = 1500,
-        maxRetries = 3,
+        maxRetries = 4,
         action = { root, _ ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
-            // Accessibility first
-            val node = NodeFinder.findByText(root, "Cancel", exact = true)
-                ?: NodeFinder.findByText(root, "Cancel")
-            if (node != null && ActionExecutor.click(node)) {
-                Log.i(TAG, "[cancel] Tapped PickMe Cancel via accessibility")
+
+            val (screenW, screenH) = ActionExecutor.getScreenSize(service)
+            // Top-right region: upper 20% by height, right 25% by width.
+            // The pre-accept "Cancel" label lives there in current PickMe builds.
+            val topBoundary = screenH * 0.20f
+            val rightBoundary = screenW * 0.70f
+
+            fun isCancelText(raw: String): Boolean {
+                val t = raw.trim()
+                return t.equals("Cancel", ignoreCase = true) ||
+                    (t.contains("Cancel", ignoreCase = true) &&
+                        !t.contains("trip", ignoreCase = true) &&
+                        !t.contains("booking", ignoreCase = true) &&
+                        t.length <= 20)
+            }
+
+            // ==== Accessibility: text or content-description in the
+            // top-right region. Flutter PickMe screens sometimes expose the
+            // label via semantics content-description rather than text.
+            val textCandidates = NodeFinder.findAllByText(root, "Cancel").toMutableList()
+            NodeFinder.findByContentDescription(root, "Cancel")?.let { textCandidates.add(it) }
+            val rect = android.graphics.Rect()
+            val topRightNode = textCandidates.firstOrNull { candidate ->
+                candidate.getBoundsInScreen(rect)
+                if (rect.isEmpty) return@firstOrNull false
+                val label = candidate.text?.toString() ?: candidate.contentDescription?.toString() ?: ""
+                isCancelText(label) &&
+                    rect.centerY() <= topBoundary &&
+                    rect.centerX() >= rightBoundary
+            }
+            if (topRightNode != null && ActionExecutor.click(topRightNode)) {
+                Log.i(TAG, "[cancel] Tapped PickMe top-right Cancel via accessibility")
                 return@AutomationStep StepResult.Success
             }
-            // OCR fallback — avoid tapping "Cancel trip"/"Cancel booking" which belong to post-accept
+            // Fall back to any accessibility Cancel match if top-right didn't hit.
+            val genericAxNode = textCandidates.firstOrNull { candidate ->
+                val label = candidate.text?.toString() ?: candidate.contentDescription?.toString() ?: ""
+                isCancelText(label)
+            }
+            if (genericAxNode != null && ActionExecutor.click(genericAxNode)) {
+                Log.i(TAG, "[cancel] Tapped PickMe Cancel via accessibility (any position)")
+                return@AutomationStep StepResult.Success
+            }
+
+            // ==== OCR fallback — Flutter-based PickMe often has no
+            // accessible text at all. Prefer blocks in the top-right region.
             val ocr = ScreenReader.captureAndRead(service)
                 ?: return@AutomationStep StepResult.Retry("No screen capture")
-            val cancelBlock = ocr.blocks
-                .filter { it.bounds != null }
-                .filter { b ->
-                    val t = b.text.trim()
-                    t.equals("Cancel", ignoreCase = true) ||
-                        (t.contains("Cancel", ignoreCase = true) &&
-                         !t.contains("trip", ignoreCase = true) &&
-                         !t.contains("booking", ignoreCase = true) &&
-                         t.length <= 20)
-                }
-                .firstOrNull()
-            if (cancelBlock?.bounds != null) {
-                val b = cancelBlock.bounds!!
-                Log.i(TAG, "[cancel] Tapping 'Cancel' via OCR at (${b.centerX()}, ${b.centerY()})")
-                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-                return@AutomationStep StepResult.Success
+
+            val cancelBlocks = ocr.blocks.filter { block ->
+                block.bounds != null && isCancelText(block.text)
             }
-            StepResult.Retry("No 'Cancel' button found")
+            if (cancelBlocks.isEmpty()) {
+                Log.w(TAG, "[cancel] No 'Cancel' OCR block found — retrying (OCR head: ${ocr.fullText.take(200)})")
+                return@AutomationStep StepResult.Retry("No 'Cancel' block visible")
+            }
+
+            val topRight = cancelBlocks.firstOrNull { block ->
+                val b = block.bounds!!
+                b.centerY() <= topBoundary && b.centerX() >= rightBoundary
+            }
+            val target = topRight ?: cancelBlocks.first()
+            val b = target.bounds!!
+            val position = if (topRight != null) "top-right" else "fallback (any)"
+            Log.i(TAG, "[cancel] Tapping PickMe Cancel via OCR at $position (${b.centerX()}, ${b.centerY()})")
+            ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+            StepResult.Success
         }
     ))
 

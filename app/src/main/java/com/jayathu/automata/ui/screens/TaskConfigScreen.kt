@@ -224,18 +224,29 @@ fun TaskConfigScreen(
 
             Button(
                 onClick = {
-                    onSave(
-                        TaskConfig(
-                            id = existingConfig?.id ?: 0,
-                            name = name.trim(),
-                            pickupAddress = pickup.trim(),
-                            destinationAddress = destination.trim(),
-                            rideType = rideType,
-                            enablePickMe = enablePickMe,
-                            enableUber = enableUber,
-                            decisionMode = decisionMode
-                        )
+                    // Use .copy() on existing tasks so fields not present in
+                    // the form (sortOrder, roundTrip) carry over unchanged.
+                    // Building from scratch was resetting sortOrder to 0,
+                    // which pushed edited tasks below any task with a
+                    // negative sortOrder — the "moved down after edit" bug.
+                    val saved = existingConfig?.copy(
+                        name = name.trim(),
+                        pickupAddress = pickup.trim(),
+                        destinationAddress = destination.trim(),
+                        rideType = rideType,
+                        enablePickMe = enablePickMe,
+                        enableUber = enableUber,
+                        decisionMode = decisionMode
+                    ) ?: TaskConfig(
+                        name = name.trim(),
+                        pickupAddress = pickup.trim(),
+                        destinationAddress = destination.trim(),
+                        rideType = rideType,
+                        enablePickMe = enablePickMe,
+                        enableUber = enableUber,
+                        decisionMode = decisionMode
                     )
+                    onSave(saved)
                 },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = isValid && !isSaving

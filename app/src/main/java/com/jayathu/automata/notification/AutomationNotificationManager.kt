@@ -180,31 +180,54 @@ class AutomationNotificationManager(private val context: Context) {
         val winnerSummary = data["winner_summary"]
         val pickMeEta = data["pickme_eta"]
         val uberEta = data["uber_eta"]
+        val loser = data["loser"]
+        val decisionMode = data["decision_mode"]
+        val decisionReason = data["decision_reason"]
+        val isRace = decisionMode == "RACE"
 
-        val title = if (winnerSummary != null) {
-            "Booking $winnerSummary"
-        } else if (winner != null) {
-            "Booking $winner"
-        } else {
-            "Price Comparison"
+        // Race mode uses different phrasing — the user isn't comparing prices,
+        // they're seeing the outcome of a first-driver-match race.
+        val title = when {
+            isRace && winner != null -> "$winner won the race"
+            isRace && data["race_timeout"] == "true" -> "Race timed out"
+            isRace && decisionReason != null ->
+                decisionReason.replaceFirstChar { it.uppercaseChar() }
+            isRace -> "Race in progress"
+            winnerSummary != null -> "Booking $winnerSummary"
+            winner != null -> "Booking $winner"
+            else -> "Price Comparison"
         }
 
         val lines = mutableListOf<String>()
-        if (pickMePrice != null) {
-            val etaSuffix = if (pickMeEta != null) " (${pickMeEta} min)" else ""
-            lines.add("PickMe: Rs $pickMePrice$etaSuffix")
-        }
-        if (uberPrice != null) {
-            val etaSuffix = if (uberEta != null) " (${uberEta} min)" else ""
-            lines.add("Uber: Rs $uberPrice$etaSuffix")
+        if (isRace) {
+            if (winner != null && loser != null) {
+                lines.add("Cancelling $loser")
+            }
+            if (decisionReason != null && winner != null) {
+                lines.add(decisionReason.replaceFirstChar { it.uppercaseChar() })
+            }
+            if (winner == null && decisionReason != null) {
+                lines.add(decisionReason.replaceFirstChar { it.uppercaseChar() })
+            }
+        } else {
+            if (pickMePrice != null) {
+                val etaSuffix = if (pickMeEta != null) " (${pickMeEta} min)" else ""
+                lines.add("PickMe: Rs $pickMePrice$etaSuffix")
+            }
+            if (uberPrice != null) {
+                val etaSuffix = if (uberEta != null) " (${uberEta} min)" else ""
+                lines.add("Uber: Rs $uberPrice$etaSuffix")
+            }
+            if (decisionReason != null) {
+                lines.add(decisionReason.replaceFirstChar { it.uppercaseChar() })
+            }
         }
 
-        val decisionReason = data["decision_reason"]
-        if (decisionReason != null) {
-            lines.add(decisionReason.replaceFirstChar { it.uppercaseChar() })
+        val summary = if (lines.isEmpty()) {
+            if (isRace) "Waiting for first driver match" else "Comparing..."
+        } else {
+            lines.joinToString("\n")
         }
-
-        val summary = if (lines.isEmpty()) "Comparing..." else lines.joinToString("\n")
 
         val pendingIntent = PendingIntent.getActivity(
             context,

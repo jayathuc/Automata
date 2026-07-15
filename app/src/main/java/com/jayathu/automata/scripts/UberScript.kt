@@ -10,6 +10,7 @@ import com.jayathu.automata.engine.AutomationStep
 import com.jayathu.automata.engine.NodeFinder
 import com.jayathu.automata.engine.OcrResult
 import com.jayathu.automata.engine.ScreenReader
+import com.jayathu.automata.engine.StepContext
 import com.jayathu.automata.engine.StepResult
 import com.jayathu.automata.engine.UiInspector
 import com.jayathu.automata.service.AutomataAccessibilityService
@@ -58,23 +59,28 @@ object UberScript {
         service: AutomataAccessibilityService,
         root: android.view.accessibility.AccessibilityNodeInfo
     ): StepResult {
-        val ocr = ScreenReader.captureAndRead(service)
-        if (ocr != null) {
-            val blocks = ScreenReader.findTextBlocks(ocr, "Continue")
-            if (blocks.isNotEmpty() && blocks.first().bounds != null) {
-                val b = blocks.first().bounds!!
-                Log.i(TAG, "Tapping 'Continue' via OCR at (${b.centerX()}, ${b.centerY()})")
-                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-                return StepResult.Success
+        val candidates = listOf("Continue", "CONTINUE", "Continue anyway", "Yes, continue", "OK")
+        // Accessibility first — most reliable when the button is real.
+        for (label in candidates) {
+            val node = NodeFinder.findByText(root, label, exact = true)
+                ?: NodeFinder.findByText(root, label)
+            if (node != null) {
+                Log.i(TAG, "Tapping '$label' via accessibility")
+                if (ActionExecutor.click(node)) return StepResult.Success
             }
         }
-        // Accessibility fallback
-        val node = NodeFinder.findByText(root, "Continue", exact = true)
-            ?: NodeFinder.findByText(root, "Continue")
-        if (node != null) {
-            Log.i(TAG, "Tapping 'Continue' via accessibility")
-            ActionExecutor.click(node)
-            return StepResult.Success
+        // OCR fallback.
+        val ocr = ScreenReader.captureAndRead(service)
+        if (ocr != null) {
+            for (label in candidates) {
+                val blocks = ScreenReader.findTextBlocks(ocr, label)
+                if (blocks.isNotEmpty() && blocks.first().bounds != null) {
+                    val b = blocks.first().bounds!!
+                    Log.i(TAG, "Tapping '$label' via OCR at (${b.centerX()}, ${b.centerY()})")
+                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                    return StepResult.Success
+                }
+            }
         }
         return StepResult.Retry("Could not find 'Continue' button")
     }
@@ -147,19 +153,28 @@ object UberScript {
         // Wait for ride options to render — no price read, race mode doesn't need prices.
         steps.add(waitForRideOptions())
 
-        // Booking tail (same as before).
+        // Booking tail.
         steps.add(selectRideType(mapped))
         steps.add(tapChooseRide(mapped))
         if (mapped == ZIP_TEXT) {
+            // Intercity keeps its existing sequential tail — the fare-expired
+            // recovery loop would also need to re-run the intercity subprompts,
+            // which is deferred to a follow-up.
             steps.add(handleIntercityTripPrompt())
             steps.add(handleDepartureTimePrompt())
             steps.add(tapBookIntercityTrip())
-        }
-        steps.add(handleForMePrompt())
-        steps.add(tapConfirmPickup())
-        steps.add(handleContinueWithoutFarePrompt())
-        if (autoBypassSomeoneElse) {
-            steps.add(handleNotForSomeoneElsePrompt())
+            steps.add(handleForMePrompt())
+            steps.add(tapConfirmPickup())
+            steps.add(handleConfirmNewFarePrompt())
+            steps.add(handleContinueWithoutFarePrompt())
+            if (autoBypassSomeoneElse) {
+                steps.add(handleNotForSomeoneElsePrompt())
+            }
+        } else {
+            // Non-intercity: submit inside a fare-expired recovery loop. On
+            // popup, dismiss + re-select vehicle + retry (up to 3 attempts).
+            steps.add(handleForMePrompt())
+            steps.add(submitBookingWithFareRecovery(mapped, autoBypassSomeoneElse))
         }
         return steps
     }
@@ -185,6 +200,7 @@ object UberScript {
         }
         steps.add(handleForMePrompt())
         steps.add(tapConfirmPickup())
+        steps.add(handleConfirmNewFarePrompt())
         steps.add(handleContinueWithoutFarePrompt())
         if (autoBypassSomeoneElse) {
             steps.add(handleNotForSomeoneElsePrompt())
@@ -1492,6 +1508,30 @@ object UberScript {
                     }
                 }
 
+                // Prefix match — if the row is only partially visible at the
+                // bottom of the sheet (e.g. "Zi" for "Zip") the two branches
+                // above miss because `text.contains("Zip")` is false. Try
+                // progressively shorter prefixes of the ride-type name down
+                // to 2 chars. Only kicks in for ride types with 3+ chars so
+                // we don't false-match on single-letter noise.
+                if ((blocks.isEmpty() || blocks.first().bounds == null) &&
+                    uberRideType.length >= 3
+                ) {
+                    for (len in (uberRideType.length - 1) downTo 2) {
+                        val prefix = uberRideType.substring(0, len)
+                        val prefixMatch = ocr.blocks.filter { block ->
+                            val t = block.text.trim()
+                            t.startsWith(prefix, ignoreCase = true) && block.bounds != null
+                        }
+                        if (prefixMatch.isNotEmpty()) {
+                            blocks = prefixMatch
+                            tappingLabel = "${prefixMatch.first().text} (prefix='$prefix')"
+                            Log.i(TAG, "Ride-type prefix match: '$prefix' → '${prefixMatch.first().text}'")
+                            break
+                        }
+                    }
+                }
+
                 if (blocks.isNotEmpty() && blocks.first().bounds != null) {
                     val b = blocks.first().bounds!!
                     Log.i(TAG, "Tapping ride type '$tappingLabel' via OCR at (${b.centerX()}, ${b.centerY()})")
@@ -1535,54 +1575,84 @@ object UberScript {
 
     /**
      * Tap the "Choose [type]" button (e.g. "Choose Moto") to confirm booking.
+     * Robust across Uber label variants and half-collapsed bottom sheets.
      */
     private fun tapChooseRide(uberRideType: String) = AutomationStep(
         name = "Tap Choose $uberRideType",
         waitCondition = { root ->
             root.packageName?.toString() == PACKAGE
         },
-        timeoutMs = 10_000,
+        timeoutMs = 15_000,
         delayAfterMs = 2000,
-        maxRetries = 3,
+        maxRetries = 5,
         action = { root, ctx ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
-            val chooseText = "Choose $uberRideType"
+            // Uber A/Bs button labels — cover the ones seen in the wild.
+            val candidates = listOf(
+                "Choose $uberRideType",
+                "Confirm $uberRideType",
+                "Book $uberRideType",
+                "Request $uberRideType",
+                "Choose $uberRideType ride",
+                "Choose a trip"
+            )
 
-            // Try accessibility first
-            val node = NodeFinder.findByText(root, chooseText)
-                ?: NodeFinder.findByText(root, "Choose a trip")
-            if (node != null) {
-                Log.i(TAG, "Tapping '$chooseText' via accessibility")
-                if (ActionExecutor.click(node)) {
-                    return@AutomationStep StepResult.Success
+            // Accessibility first — try every candidate before falling to OCR.
+            for (label in candidates) {
+                val node = NodeFinder.findByText(root, label, exact = true)
+                    ?: NodeFinder.findByText(root, label)
+                if (node != null) {
+                    Log.i(TAG, "Tapping '$label' via accessibility")
+                    if (ActionExecutor.click(node)) {
+                        return@AutomationStep StepResult.Success
+                    }
                 }
             }
 
-            // OCR fallback
+            // OCR fallback — search by candidate labels, then by prefix.
             val ocr = ScreenReader.captureAndRead(service)
             if (ocr != null) {
-                val blocks = ScreenReader.findTextBlocks(ocr, chooseText)
-                    .ifEmpty { ScreenReader.findTextBlocks(ocr, "Choose") }
-                if (blocks.isNotEmpty() && blocks.first().bounds != null) {
-                    val b = blocks.first().bounds!!
-                    Log.i(TAG, "Tapping '$chooseText' via OCR at (${b.centerX()}, ${b.centerY()})")
+                for (label in candidates) {
+                    val blocks = ScreenReader.findTextBlocks(ocr, label)
+                    if (blocks.isNotEmpty() && blocks.first().bounds != null) {
+                        val b = blocks.first().bounds!!
+                        Log.i(TAG, "Tapping '$label' via OCR at (${b.centerX()}, ${b.centerY()})")
+                        ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                        return@AutomationStep StepResult.Success
+                    }
+                }
+                // Last-resort prefix match: any block starting with "Choose",
+                // "Confirm", "Book", or "Request" and mentioning the ride type.
+                val prefixes = listOf("Choose", "Confirm", "Book", "Request")
+                val prefixMatch = ocr.blocks.firstOrNull { block ->
+                    val t = block.text.trim()
+                    val matchesPrefix = prefixes.any { p -> t.startsWith(p, ignoreCase = true) }
+                    val mentionsRide = t.contains(uberRideType, ignoreCase = true)
+                    matchesPrefix && mentionsRide && block.bounds != null
+                }
+                if (prefixMatch?.bounds != null) {
+                    val b = prefixMatch.bounds!!
+                    Log.i(TAG, "Tapping prefix match '${prefixMatch.text}' via OCR at (${b.centerX()}, ${b.centerY()})")
                     ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
                     return@AutomationStep StepResult.Success
                 }
             }
 
-            // The bottom sheet may be half-collapsed, hiding this ride type.
-            // Expand it once then retry before giving up.
-            if (ctx.collectedData["uber_choose_expand_done"] != "true") {
-                ctx.collectedData["uber_choose_expand_done"] = "true"
-                Log.i(TAG, "'$chooseText' not visible — expanding ride options sheet")
+            // Bottom sheet may be half-collapsed. Allow up to 3 expansion
+            // attempts — one expansion isn't always enough (Uber sometimes
+            // re-collapses on ride-type change, or the first swipe lands in
+            // the middle instead of fully expanded).
+            val expandCount = ctx.collectedData["uber_choose_expand_count"]?.toIntOrNull() ?: 0
+            if (expandCount < 3) {
+                ctx.collectedData["uber_choose_expand_count"] = (expandCount + 1).toString()
+                Log.i(TAG, "'Choose $uberRideType' not visible — expanding ride options sheet (attempt ${expandCount + 1}/3)")
                 expandRideOptionsSheet(service)
                 return@AutomationStep StepResult.Retry("Expanded ride options sheet")
             }
 
-            StepResult.Retry("Could not find '$chooseText' button")
+            StepResult.Retry("Could not find 'Choose $uberRideType' button")
         }
     )
 
@@ -2192,6 +2262,81 @@ object UberScript {
     )
 
     /**
+     * Handle Uber's "Confirm new fare" banner — shown after pickup
+     * confirmation when the pickup point change caused the fare to update
+     * ("Your total fare was updated to reflect your new pick up point").
+     * Taps the "Confirm fare" button so the booking proceeds; skips if the
+     * banner isn't present (it's optional — most bookings don't show it).
+     */
+    private fun handleConfirmNewFarePrompt() = AutomationStep(
+        name = "Handle 'Confirm new fare' banner",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 8_000,
+        delayAfterMs = 1500,
+        maxRetries = 3,
+        action = { root, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            // Already past the banner?
+            val pastNode = NodeFinder.findByText(root, "Looking for")
+                ?: NodeFinder.findByText(root, "Requesting")
+                ?: NodeFinder.findByText(root, "Finding your ride")
+                ?: NodeFinder.findByText(root, "Meet at")
+                ?: NodeFinder.findByText(root, "Your driver")
+            if (pastNode != null) return@AutomationStep StepResult.Skip("Past new-fare banner")
+
+            // Accessibility first for the Confirm-fare button. These labels
+            // are specific to this banner so a hit is safe.
+            val confirmFareCandidates = listOf(
+                "Confirm fare",
+                "Confirm Fare",
+                "Confirm new fare"
+            )
+            for (label in confirmFareCandidates) {
+                val node = NodeFinder.findByText(root, label, exact = true)
+                    ?: NodeFinder.findByText(root, label)
+                if (node != null && ActionExecutor.click(node)) {
+                    Log.i(TAG, "Tapped '$label' via accessibility (new-fare banner)")
+                    return@AutomationStep StepResult.Success
+                }
+            }
+
+            // OCR fallback — verify the banner text is on screen before
+            // tapping a "Confirm" label; several other Uber screens have a
+            // plain "Confirm" button (e.g. "Confirm pickup") we must not
+            // mis-tap here.
+            val ocr = ScreenReader.captureAndRead(service) ?: return@AutomationStep StepResult.Skip("No OCR")
+            val text = ocr.fullText.lowercase()
+
+            // Fare-expired takes precedence — let outer recovery handle it.
+            if (text.contains("fare has expired") || text.contains("fare expired")) {
+                return@AutomationStep StepResult.Skip("Fare expired — outer recovery handles")
+            }
+
+            val hasBanner = text.contains("confirm new fare") ||
+                text.contains("total fare was updated") ||
+                text.contains("fare was updated") ||
+                (text.contains("new fare") && text.contains("pick up"))
+            if (!hasBanner) {
+                return@AutomationStep StepResult.Skip("New-fare banner not present")
+            }
+            Log.i(TAG, "Detected 'Confirm new fare' banner")
+            for (label in confirmFareCandidates) {
+                val blocks = ScreenReader.findTextBlocks(ocr, label)
+                if (blocks.isNotEmpty() && blocks.first().bounds != null) {
+                    val b = blocks.first().bounds!!
+                    Log.i(TAG, "Tapping '$label' via OCR at (${b.centerX()}, ${b.centerY()})")
+                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                    return@AutomationStep StepResult.Success
+                }
+            }
+            // Banner visible but tap target missing — retry.
+            StepResult.Retry("Banner visible but Confirm-fare button not found")
+        }
+    )
+
+    /**
      * Handle "Is this trip for someone else?" prompt that appears AFTER
      * confirming the pickup location when you are far from the pickup.
      * Tap "No, it's for me" if shown, otherwise skip.
@@ -2201,58 +2346,81 @@ object UberScript {
         waitCondition = { root ->
             root.packageName?.toString() == PACKAGE
         },
-        timeoutMs = 6_000,
+        timeoutMs = 12_000,
         delayAfterMs = 1000,
-        maxRetries = 1,
+        maxRetries = 4,
         action = { root, _ ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
-            // Check if the ride is already being requested (no prompt appeared)
-            val alreadyRequesting = NodeFinder.findByText(root, "Looking for")
+            // ==== Are we already past the popup? Then Skip. ====
+            val pastPopupNode = NodeFinder.findByText(root, "Looking for")
                 ?: NodeFinder.findByText(root, "Requesting")
                 ?: NodeFinder.findByText(root, "Finding your ride")
-            if (alreadyRequesting != null) {
-                Log.i(TAG, "Ride already being requested, no 'someone else' prompt")
-                return@AutomationStep StepResult.Skip("Already requesting")
+                ?: NodeFinder.findByText(root, "Meet at")
+                ?: NodeFinder.findByText(root, "Your driver")
+            if (pastPopupNode != null) {
+                return@AutomationStep StepResult.Skip("Past 'someone else' popup")
             }
 
-            // Try accessibility node first
-            val noForMeNode = NodeFinder.findByText(root, "No, it's for me")
-                ?: NodeFinder.findByText(root, "No, It's For Me")
-                ?: NodeFinder.findByText(root, "it's for me")
-            if (noForMeNode != null) {
-                Log.i(TAG, "Found 'No, it's for me' prompt, tapping")
-                if (ActionExecutor.click(noForMeNode)) {
+            // ==== Try accessibility first for the button. ====
+            val noForMeCandidates = listOf(
+                "No, it's for me",
+                "No, It's For Me",
+                "No, it is for me",
+                "it's for me",
+                "For me",
+                "No"
+            )
+            for (label in noForMeCandidates) {
+                val node = NodeFinder.findByText(root, label, exact = true)
+                    ?: NodeFinder.findByText(root, label)
+                if (node != null && ActionExecutor.click(node)) {
+                    Log.i(TAG, "Tapped '$label' via accessibility")
                     return@AutomationStep StepResult.Success
                 }
             }
 
-            // OCR fallback
+            // ==== OCR pass to double-check "past popup" markers AND find button. ====
             val ocr = ScreenReader.captureAndRead(service)
             if (ocr != null) {
-                Log.i(TAG, "Someone-else prompt OCR: ${ocr.fullText.take(300)}")
-
-                // Already requesting — no prompt
-                if (ocr.fullText.contains("Looking for", ignoreCase = true) ||
-                    ocr.fullText.contains("Requesting", ignoreCase = true)) {
-                    Log.i(TAG, "Ride already being requested, skipping")
-                    return@AutomationStep StepResult.Skip("Already requesting")
+                val text = ocr.fullText.lowercase()
+                val pastPopupText = text.contains("looking for") ||
+                    text.contains("requesting") ||
+                    text.contains("finding your ride") ||
+                    text.contains("meet at") ||
+                    text.contains("pick-up spot") ||
+                    text.contains("your driver")
+                if (pastPopupText) {
+                    return@AutomationStep StepResult.Skip("Past 'someone else' popup")
                 }
 
-                // Look for "it's for me" text via OCR
-                val blocks = ScreenReader.findTextBlocks(ocr, "it's for me")
-                if (blocks.isNotEmpty() && blocks.first().bounds != null) {
-                    val b = blocks.first().bounds!!
-                    Log.i(TAG, "Tapping 'No, it's for me' via OCR at (${b.centerX()}, ${b.centerY()})")
-                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-                    return@AutomationStep StepResult.Success
+                // Fare-expired shows here sometimes too — let outer recovery handle.
+                if (text.contains("fare has expired") || text.contains("fare expired")) {
+                    return@AutomationStep StepResult.Skip("Fare expired — outer recovery handles")
+                }
+
+                val hasPopupText = text.contains("someone else") ||
+                    text.contains("for someone else") ||
+                    text.contains("it's for me")
+                if (hasPopupText) {
+                    for (label in listOf("No, it's for me", "it's for me", "For me", "No")) {
+                        val blocks = ScreenReader.findTextBlocks(ocr, label)
+                        if (blocks.isNotEmpty() && blocks.first().bounds != null) {
+                            val b = blocks.first().bounds!!
+                            Log.i(TAG, "Tapping '$label' via OCR at (${b.centerX()}, ${b.centerY()})")
+                            ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                            return@AutomationStep StepResult.Success
+                        }
+                    }
                 }
             }
 
-            // Prompt not shown — skip
-            Log.i(TAG, "No 'someone else' prompt detected, skipping")
-            StepResult.Skip("No 'someone else' prompt")
+            // Neither past-popup markers nor the popup itself detected. OCR
+            // may have missed the text or the popup hasn't rendered yet.
+            // Retry rather than silently Skip.
+            Log.w(TAG, "'Someone else' popup state unclear — retrying")
+            StepResult.Retry("'Someone else' popup state unclear")
         }
     )
 
@@ -2264,31 +2432,82 @@ object UberScript {
     private fun handleContinueWithoutFarePrompt() = AutomationStep(
         name = "Handle 'Continue without seeing fare' dialog",
         waitCondition = { root -> root.packageName?.toString() == PACKAGE },
-        timeoutMs = 6_000,
+        timeoutMs = 12_000,
         delayAfterMs = 1500,
-        maxRetries = 2,
+        maxRetries = 4,
         action = { root, _ ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
-            val ocr = ScreenReader.captureAndRead(service)
-            if (ocr != null) {
-                val text = ocr.fullText.lowercase()
-                if (text.contains("meet at") ||
-                    text.contains("confirming") ||
-                    text.contains("requesting") ||
-                    text.contains("looking for")) {
-                    return@AutomationStep StepResult.Skip("Past fare dialog")
-                }
-                val hasDialog = text.contains("without seeing fare") ||
-                    text.contains("without seeing") ||
-                    (text.contains("fare") && text.contains("continue"))
-                if (hasDialog) {
-                    Log.i(TAG, "Detected 'Continue without seeing fare' dialog")
-                    return@AutomationStep tapContinueButton(service, root)
+            // ==== Are we already past the popup? Check accessibility first
+            // for reliable markers before doing anything else. ====
+            val pastDialogNode = NodeFinder.findByText(root, "Meet at")
+                ?: NodeFinder.findByText(root, "Looking for")
+                ?: NodeFinder.findByText(root, "Requesting")
+                ?: NodeFinder.findByText(root, "Finding your ride")
+                ?: NodeFinder.findByText(root, "Your driver")
+            if (pastDialogNode != null) {
+                return@AutomationStep StepResult.Skip("Past fare dialog")
+            }
+
+            // ==== Continue button visible via accessibility? Tap it.
+            // This is the reliable path — OCR-based detection was skipping
+            // silently when the dialog text was ambiguous. Since a lone
+            // "Continue" button on the confirm-pickup screen is specific to
+            // this popup, tapping it directly is safe. ====
+            val continueCandidates = listOf(
+                "Continue",
+                "CONTINUE",
+                "Continue anyway",
+                "Yes, continue"
+            )
+            for (label in continueCandidates) {
+                val node = NodeFinder.findByText(root, label, exact = true)
+                    ?: NodeFinder.findByText(root, label)
+                if (node != null) {
+                    Log.i(TAG, "Tapping '$label' via accessibility (Continue-without-fare)")
+                    if (ActionExecutor.click(node)) return@AutomationStep StepResult.Success
                 }
             }
-            StepResult.Skip("Fare dialog not present")
+
+            // ==== OCR pass — dual purpose: verify past-dialog markers AND
+            // find a Continue button if accessibility missed it. ====
+            val ocr = ScreenReader.captureAndRead(service)
+                ?: return@AutomationStep StepResult.Retry("No screen capture")
+            val text = ocr.fullText.lowercase()
+
+            val pastDialogText = text.contains("meet at") ||
+                text.contains("pick-up spot") ||
+                text.contains("confirming") ||
+                text.contains("requesting") ||
+                text.contains("looking for") ||
+                text.contains("finding your ride") ||
+                text.contains("your driver")
+            if (pastDialogText) {
+                return@AutomationStep StepResult.Skip("Past fare dialog")
+            }
+
+            // Fare-expired popup arriving before Continue — let outer
+            // submitBookingWithFareRecovery handle it on its next boundary.
+            if (text.contains("fare has expired") || text.contains("fare expired")) {
+                return@AutomationStep StepResult.Skip("Fare expired — outer recovery handles")
+            }
+
+            // OCR-based tap.
+            for (label in continueCandidates) {
+                val blocks = ScreenReader.findTextBlocks(ocr, label)
+                if (blocks.isNotEmpty() && blocks.first().bounds != null) {
+                    val b = blocks.first().bounds!!
+                    Log.i(TAG, "Tapping '$label' via OCR at (${b.centerX()}, ${b.centerY()})")
+                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
+                    return@AutomationStep StepResult.Success
+                }
+            }
+
+            // Nothing conclusive. Retry rather than silently Skip — silent
+            // Skip is what caused the "script didn't tap Continue" bug.
+            Log.w(TAG, "Fare dialog state unclear — retrying")
+            StepResult.Retry("Fare dialog state unclear")
         }
     )
 
@@ -2364,6 +2583,168 @@ object UberScript {
     }
 
     /**
+     * True if Uber's "This fare has expired. Please request again." popup is
+     * currently visible. Used by both the race-mode booking recovery
+     * ([submitBookingWithFareRecovery]) and the cheapest-mode price-read
+     * fallback ([fallbackEnterBookingAndCapturePrice]).
+     */
+    private suspend fun isFareExpired(service: AutomataAccessibilityService): Boolean {
+        val ocr = ScreenReader.captureAndRead(service) ?: return false
+        val text = ocr.fullText.lowercase()
+        return text.contains("fare has expired") ||
+            text.contains("fare expired") ||
+            (text.contains("something went wrong") && text.contains("request again"))
+    }
+
+    /** Tap OK on the fare-expired popup and wait for the ride-options screen to settle. */
+    private suspend fun dismissFareExpired(service: AutomataAccessibilityService) {
+        val r = service.getRootNode() ?: return
+        Log.w(TAG, "[fallback] Dismissing fare-expired popup")
+        tryTapByText(service, r, "Ok", listOf("OK", "Okay"))
+        kotlinx.coroutines.delay(2500)
+    }
+
+    /**
+     * Run one sub-step with its own timeout/retry budget, checking for the
+     * fare-expired popup on every retry cycle. Returns a small sentinel string:
+     *   "success"           — step completed (Success/SuccessWithData/Skip)
+     *   "fare_expired"      — Uber's fare-expired popup appeared
+     *   "failure:<reason>"  — step failed or timed out (reason after the colon)
+     *
+     * Shared by [submitBookingWithFareRecovery] and [fallbackEnterBookingAndCapturePrice].
+     */
+    private suspend fun runSubStep(
+        service: AutomataAccessibilityService,
+        step: AutomationStep,
+        ctx: StepContext
+    ): String {
+        val deadline = System.currentTimeMillis() + step.timeoutMs
+        var attempts = 0
+        while (System.currentTimeMillis() < deadline && attempts <= step.maxRetries) {
+            if (isFareExpired(service)) return "fare_expired"
+            val r = service.getRootNode()
+            if (r == null) {
+                kotlinx.coroutines.delay(300)
+                continue
+            }
+            if (!step.waitCondition(r)) {
+                kotlinx.coroutines.delay(400)
+                continue
+            }
+            when (val result = step.action(r, ctx)) {
+                is StepResult.Success,
+                is StepResult.SuccessWithData,
+                is StepResult.Skip -> {
+                    kotlinx.coroutines.delay(step.delayAfterMs)
+                    return "success"
+                }
+                is StepResult.Retry -> {
+                    if (isFareExpired(service)) return "fare_expired"
+                    attempts++
+                    kotlinx.coroutines.delay(600)
+                }
+                is StepResult.Failure -> return "failure:${result.reason}"
+            }
+        }
+        return if (isFareExpired(service)) "fare_expired" else "failure:Timed out in '${step.name}'"
+    }
+
+    /**
+     * Race-mode booking submission with fare-expired popup recovery.
+     *
+     * Runs [tapConfirmPickup] → [handleContinueWithoutFarePrompt] → optionally
+     * [handleNotForSomeoneElsePrompt] as an inline sub-sequence, checking for
+     * Uber's "This fare has expired" popup at every sub-step boundary. On
+     * detection the popup is dismissed, then the vehicle is re-selected
+     * ([selectRideType] + [tapChooseRide]) to refresh the fare, and the submit
+     * sub-sequence retries — up to 3 attempts total. Returns
+     * `Failure("UBER_FARE_EXPIRED")` on give-up, which the existing race soft-fail
+     * wrapper ([RideOrchestrator.RACE_UBER_BOOKING_FAILED_KEY]) already handles.
+     *
+     * Intercity (Zip) is not supported — the recovery head would need to re-run
+     * `handleIntercityTripPrompt` / `handleDepartureTimePrompt` /
+     * `tapBookIntercityTrip` as well, which is deferred to a follow-up.
+     */
+    private fun submitBookingWithFareRecovery(
+        uberRideType: String,
+        autoBypassSomeoneElse: Boolean
+    ) = AutomationStep(
+        name = "Submit Uber booking",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 60_000,
+        delayAfterMs = 500,
+        maxRetries = 0,
+        action = { _, ctx ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Failure("No accessibility service")
+
+            val submitSubSteps = buildList {
+                add(tapConfirmPickup())
+                // Uber may show a "Confirm new fare" banner right after the
+                // pickup tap when the location change causes a fare update.
+                // Placed before the Continue-without-fare handler so the
+                // new-fare popup gets first look at the screen; the two
+                // popups are usually mutually exclusive.
+                add(handleConfirmNewFarePrompt())
+                add(handleContinueWithoutFarePrompt())
+                if (autoBypassSomeoneElse) add(handleNotForSomeoneElsePrompt())
+            }
+            val recoveryHead = listOf(
+                selectRideType(uberRideType),
+                tapChooseRide(uberRideType)
+            )
+
+            // Cap at 2 attempts — after seeing fare-expired twice, giving up
+            // is faster and less annoying than a third round-trip. Race mode
+            // will soft-fail Uber, PickMe (or the race timeout) takes over.
+            val maxAttempts = 2
+            for (attempt in 1..maxAttempts) {
+                Log.i(TAG, "[submit] Attempt $attempt/$maxAttempts")
+                var fareExpiredHit = false
+                for (subStep in submitSubSteps) {
+                    when (val result = runSubStep(service, subStep, ctx)) {
+                        "success" -> { /* continue */ }
+                        "fare_expired" -> {
+                            Log.w(TAG, "[submit] Fare-expired popup during '${subStep.name}' (attempt $attempt)")
+                            dismissFareExpired(service)
+                            fareExpiredHit = true
+                            break
+                        }
+                        else -> {
+                            val reason = result.removePrefix("failure:")
+                            Log.w(TAG, "[submit] Sub-step '${subStep.name}' failed: $reason")
+                            return@AutomationStep StepResult.Failure(reason)
+                        }
+                    }
+                }
+                if (!fareExpiredHit) return@AutomationStep StepResult.Success
+
+                // Fare expired — re-select vehicle before next submit attempt.
+                for (recoveryStep in recoveryHead) {
+                    when (val r = runSubStep(service, recoveryStep, ctx)) {
+                        "success" -> { /* continue */ }
+                        "fare_expired" -> {
+                            // Popup came back during recovery — dismiss and let the
+                            // outer loop try again from scratch on the next attempt.
+                            dismissFareExpired(service)
+                        }
+                        else -> {
+                            val reason = r.removePrefix("failure:")
+                            Log.w(TAG, "[submit] Recovery step '${recoveryStep.name}' failed: $reason")
+                            return@AutomationStep StepResult.Failure(
+                                "Fare-expired recovery failed at '${recoveryStep.name}': $reason"
+                            )
+                        }
+                    }
+                }
+            }
+
+            Log.e(TAG, "[submit] Fare expired $maxAttempts times — giving up")
+            StepResult.Failure("UBER_FARE_EXPIRED")
+        }
+    )
+
+    /**
      * Wait for the "Confirming ride" / "Meet at your pick-up spot" screen to appear.
      * Sets the safety sentinel collectedData["uber_fallback_in_progress"] so downstream
      * logic knows a real Uber request is live and must be cancelled.
@@ -2431,8 +2812,19 @@ object UberScript {
                 }
             }
 
-            // Tier 1 — content description
-            val descCandidates = listOf("More options", "Trip details", "Expand", "More")
+            // Tier 1 — content description. Widened to cover Uber's various
+            // labels for the three-dots overflow icon.
+            val descCandidates = listOf(
+                "More options",
+                "More Options",
+                "Trip details",
+                "Trip Details",
+                "Expand",
+                "More",
+                "Options",
+                "Overflow menu",
+                "Menu"
+            )
             for (desc in descCandidates) {
                 val node = NodeFinder.findByContentDescription(root, desc)
                 if (node != null) {
@@ -2443,13 +2835,19 @@ object UberScript {
                 }
             }
 
-            // Need "Meet at" anchor for tiers 2 and 3
+            // Need "Meet at" anchor for tiers 2 and 3. Note: swiping the sheet
+            // up (previously attempted here) does NOT reveal the three-dots
+            // on this screen — that gesture is for the ride-options screen,
+            // not the confirming-ride screen. Just retry via the step's own
+            // retry budget so a slower render gets a chance to complete.
             val ocr2 = ScreenReader.captureAndRead(service)
                 ?: return@AutomationStep StepResult.Retry("No screen capture")
             val meetBlock = ScreenReader.findTextBlocks(ocr2, "Meet at").firstOrNull()
                 ?: ScreenReader.findTextBlocks(ocr2, "pick-up").firstOrNull()
+                ?: ScreenReader.findTextBlocks(ocr2, "Pick-up").firstOrNull()
+                ?: ScreenReader.findTextBlocks(ocr2, "Pickup").firstOrNull()
             if (meetBlock?.bounds == null) {
-                Log.w(TAG, "[fallback] Could not find 'Meet at' anchor")
+                Log.w(TAG, "[fallback] Could not find 'Meet at' anchor — retrying")
                 return@AutomationStep StepResult.Retry("'Meet at' row not visible")
             }
             val meetY = meetBlock.bounds!!.centerY()
@@ -2551,19 +2949,47 @@ object UberScript {
     private fun fallbackTapSkip() = AutomationStep(
         name = "Tap 'Skip' on cancellation reason",
         waitCondition = { root -> root.packageName?.toString() == PACKAGE },
-        timeoutMs = 8_000,
+        timeoutMs = 12_000,
         delayAfterMs = 1500,
-        maxRetries = 3,
-        action = { root, _ ->
+        maxRetries = 5,
+        action = { root, ctx ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
-            if (tryTapByText(service, root, "Skip")) {
-                StepResult.Success
-            } else {
-                // Some Uber variants don't show a reason screen — just skip this step
-                Log.i(TAG, "[fallback] No 'Skip' button, continuing")
-                StepResult.Skip("No reason-selection screen")
+
+            // Fast path: if we're already on the final cancel confirmation
+            // screen (Yes, cancel / Cancel request), the reason screen was
+            // skipped by Uber — pass through.
+            val alreadyPast = NodeFinder.findByText(root, "Yes, cancel")
+                ?: NodeFinder.findByText(root, "Cancel request")
+                ?: NodeFinder.findByText(root, "Cancel Request")
+            if (alreadyPast != null) {
+                return@AutomationStep StepResult.Skip("Past reason screen")
             }
+
+            // Accessibility + OCR search across Uber's Skip-label variants.
+            val skipCandidates = listOf("Skip", "SKIP", "Skip for now", "Not now", "No thanks")
+            for (label in skipCandidates) {
+                if (tryTapByText(service, root, label)) {
+                    Log.i(TAG, "[fallback] Tapped '$label' on cancel-reason screen")
+                    return@AutomationStep StepResult.Success
+                }
+            }
+
+            // Reason screen isn't up yet (may still be rendering) — retry
+            // several times before giving up. Previously we Skipped silently,
+            // which caused the entire cancel chain to fail when Uber was
+            // slow to render the reason screen.
+            val attempt = (ctx.collectedData["uber_skip_attempts"]?.toIntOrNull() ?: 0) + 1
+            ctx.collectedData["uber_skip_attempts"] = attempt.toString()
+            if (attempt >= 5) {
+                // After 5 attempts, assume Uber's reason screen isn't coming
+                // (some variants skip it entirely). Move on so fallbackTapFinalCancel
+                // gets a chance instead of holding up the whole cancel chain.
+                Log.i(TAG, "[fallback] No Skip button after $attempt attempts — assuming reason screen was skipped")
+                return@AutomationStep StepResult.Skip("Reason screen never appeared")
+            }
+            Log.w(TAG, "[fallback] Skip button not found (attempt $attempt) — retrying")
+            StepResult.Retry("Skip button not visible yet")
         }
     )
 
@@ -2787,60 +3213,15 @@ object UberScript {
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
-            suspend fun isFareExpired(): Boolean {
-                val ocr = ScreenReader.captureAndRead(service) ?: return false
-                val text = ocr.fullText.lowercase()
-                return text.contains("fare has expired") ||
-                    text.contains("fare expired") ||
-                    (text.contains("something went wrong") && text.contains("request again"))
-            }
-
-            suspend fun dismissFareExpired() {
-                val r = service.getRootNode() ?: return
-                Log.w(TAG, "[fallback] Dismissing fare-expired popup")
-                tryTapByText(service, r, "Ok", listOf("OK", "Okay"))
-                kotlinx.coroutines.delay(2500)
-            }
-
-            // Run one sub-step with its own timeout/retry budget. Returns:
-            //   "success"           — step completed (Success/SuccessWithData/Skip)
-            //   "fare_expired"      — Uber's fare-expired popup appeared
-            //   "failure:<reason>"  — step failed or timed out
-            suspend fun runSubStep(step: AutomationStep): String {
-                val deadline = System.currentTimeMillis() + step.timeoutMs
-                var attempts = 0
-                while (System.currentTimeMillis() < deadline && attempts <= step.maxRetries) {
-                    if (isFareExpired()) return "fare_expired"
-                    val r = service.getRootNode()
-                    if (r == null) {
-                        kotlinx.coroutines.delay(300)
-                        continue
-                    }
-                    if (!step.waitCondition(r)) {
-                        kotlinx.coroutines.delay(400)
-                        continue
-                    }
-                    when (val result = step.action(r, ctx)) {
-                        is StepResult.Success,
-                        is StepResult.SuccessWithData,
-                        is StepResult.Skip -> {
-                            kotlinx.coroutines.delay(step.delayAfterMs)
-                            return "success"
-                        }
-                        is StepResult.Retry -> {
-                            if (isFareExpired()) return "fare_expired"
-                            attempts++
-                            kotlinx.coroutines.delay(600)
-                        }
-                        is StepResult.Failure -> return "failure:${result.reason}"
-                    }
-                }
-                return if (isFareExpired()) "fare_expired" else "failure:Timed out in '${step.name}'"
-            }
-
+            // Note: selectRideType is prepended to close a latent bug — Uber
+            // sometimes deselects the vehicle after tapping OK on the
+            // fare-expired popup, and without re-selecting, tapChooseRide
+            // can't find "Choose <ride>" and retry-exhausts.
             val subSteps = listOf(
+                selectRideType(uberRideType),
                 tapChooseRide(uberRideType),
                 tapConfirmPickup(),
+                handleConfirmNewFarePrompt(),
                 handleContinueWithoutFarePrompt(),
                 handleNotForSomeoneElsePrompt(),
                 fallbackWaitForConfirmingScreen(),
@@ -2848,18 +3229,22 @@ object UberScript {
                 fallbackExtractPrice(uberRideType)
             )
 
-            for (attempt in 1..3) {
-                Log.i(TAG, "[fallback] Booking-flow attempt $attempt/3")
+            // Cap at 2 attempts — after two fare-expired popups in a row Uber
+            // is unlikely to give us a valid fare; failing fast keeps the
+            // whole race from stalling on this one app.
+            val maxAttempts = 2
+            for (attempt in 1..maxAttempts) {
+                Log.i(TAG, "[fallback] Booking-flow attempt $attempt/$maxAttempts")
                 var fareExpiredHit = false
 
                 for (subStep in subSteps) {
-                    when (val result = runSubStep(subStep)) {
+                    when (val result = runSubStep(service, subStep, ctx)) {
                         "success" -> {
                             // continue to next sub-step
                         }
                         "fare_expired" -> {
                             Log.w(TAG, "[fallback] Fare-expired popup during '${subStep.name}' (attempt $attempt)")
-                            dismissFareExpired()
+                            dismissFareExpired(service)
                             // If we had marked the request as live, we're no longer on the
                             // confirming screen — clear so downstream cancellation is a no-op
                             ctx.collectedData.remove("uber_fallback_in_progress")
@@ -2877,7 +3262,7 @@ object UberScript {
                 if (!fareExpiredHit) return@AutomationStep StepResult.Success
             }
 
-            Log.e(TAG, "[fallback] Fare expired 3 times — giving up")
+            Log.e(TAG, "[fallback] Fare expired $maxAttempts times — giving up")
             StepResult.Failure("UBER_FARE_EXPIRED")
         }
     )

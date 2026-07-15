@@ -19,7 +19,18 @@ class AutomataRepository(private val database: AutomataDatabase) {
         return database.taskConfigDao().insert(config.copy(sortOrder = minOrder - 1))
     }
 
-    suspend fun updateTaskConfig(config: TaskConfig) = database.taskConfigDao().update(config)
+    /**
+     * Edit an existing task and bump it to the top of the list — matches the
+     * UX where a just-edited task should be easy to find and re-run. Also
+     * defends against fields the form doesn't render (sortOrder, roundTrip)
+     * silently drifting: the caller passes in the config it built, we
+     * override sortOrder to min-1 so it lands at position 0.
+     */
+    suspend fun updateTaskConfig(config: TaskConfig) {
+        val dao = database.taskConfigDao()
+        val minOrder = dao.getMinSortOrder() ?: 0
+        dao.update(config.copy(sortOrder = minOrder - 1))
+    }
 
     suspend fun deleteTaskConfig(config: TaskConfig) = database.taskConfigDao().delete(config)
 

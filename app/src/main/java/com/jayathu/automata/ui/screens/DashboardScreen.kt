@@ -416,8 +416,17 @@ fun DashboardScreen(
                 }
             }
 
-            // Automation status banner
+            // Automation status banner. Title is derived from the current
+            // step so race mode users see "Waiting for a winner" during the
+            // 0–180 s watch phase instead of the generic "Automation Running".
             AnimatedVisibility(visible = automationState.isRunning) {
+                val bannerTitle = when {
+                    automationState.currentStep.contains("Watch for first driver match", ignoreCase = true) ->
+                        "Waiting for a winner"
+                    automationState.currentStep.contains("race", ignoreCase = true) ->
+                        "Race in progress"
+                    else -> "Automation Running"
+                }
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -439,7 +448,7 @@ fun DashboardScreen(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "Automation Running",
+                                bannerTitle,
                                 style = MaterialTheme.typography.labelLarge
                             )
                             Text(
