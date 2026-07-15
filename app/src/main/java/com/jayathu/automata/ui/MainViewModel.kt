@@ -15,6 +15,7 @@ import com.jayathu.automata.data.model.RideApp
 import com.jayathu.automata.data.model.SavedLocation
 import com.jayathu.automata.data.model.TaskConfig
 import com.jayathu.automata.data.repository.AutomataRepository
+import com.jayathu.automata.diagnostics.DiagnosticsCollector
 import com.jayathu.automata.engine.AutomationEngine
 import com.jayathu.automata.engine.AutomationResult
 import com.jayathu.automata.engine.AutomationState
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -59,6 +61,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _debugMode = MutableStateFlow(false)
     val debugMode: StateFlow<Boolean> = _debugMode.asStateFlow()
+
+    private val _shakeToReport = MutableStateFlow(false)
+    val shakeToReport: StateFlow<Boolean> = _shakeToReport.asStateFlow()
 
     private val _autoBypassSomeoneElse = MutableStateFlow(true)
     val autoBypassSomeoneElse: StateFlow<Boolean> = _autoBypassSomeoneElse.asStateFlow()
@@ -105,6 +110,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setDebugMode(enabled: Boolean) {
         preferencesManager.debugMode = enabled
         _debugMode.value = enabled
+    }
+
+    fun setShakeToReport(enabled: Boolean) {
+        preferencesManager.shakeToReport = enabled
+        _shakeToReport.value = enabled
     }
 
     fun setAutoBypassSomeoneElse(enabled: Boolean) {
@@ -177,6 +187,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         _autoEnableLocation.value = preferencesManager.autoEnableLocation
         _debugMode.value = preferencesManager.debugMode
+        _shakeToReport.value = preferencesManager.shakeToReport
         _autoBypassSomeoneElse.value = preferencesManager.autoBypassSomeoneElse
         _overlayDurationSeconds.value = preferencesManager.overlayDurationSeconds
         _showComparisonOverlay.value = preferencesManager.showComparisonOverlay
@@ -324,6 +335,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         val steps = orchestrator.buildSteps(config)
 
+        // Start collecting run diagnostics for the problem-report feature
+        DiagnosticsCollector.startRun(context, config.name, config.decisionMode.name)
+
         // Show floating control pill with timer and stop button
         val control = AutomationControlOverlay(service) { abortAutomation() }
         controlOverlay = control
@@ -340,6 +354,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isRunning = false,
                 result = result
             )
+            // Persist the step trace and log snapshot for problem reports
+            viewModelScope.launch(Dispatchers.IO) {
+                DiagnosticsCollector.finishRun(context, result)
+            }
         }
     }
 
@@ -359,6 +377,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isRunning = false,
             result = AutomationResult.Aborted
         )
+        // Keep the partial trace: aborted runs are report-worthy too
+        // ("I stopped it because it got stuck")
+        viewModelScope.launch(Dispatchers.IO) {
+            DiagnosticsCollector.finishRun(getApplication(), AutomationResult.Aborted)
+        }
     }
 
     fun clearResult() {

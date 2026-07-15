@@ -1,5 +1,8 @@
 package com.jayathu.automata.ui.screens
 
+import android.annotation.SuppressLint
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -11,16 +14,23 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -30,16 +40,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.jayathu.automata.data.model.DecisionMode
 import com.jayathu.automata.data.model.MapProvider
 import com.jayathu.automata.data.model.RideApp
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -55,6 +69,7 @@ fun SettingsScreen(
     preferredApp: RideApp,
     mapProvider: MapProvider,
     googleMapsApiKey: String,
+    shakeToReport: Boolean,
     onAutoEnableLocationChange: (Boolean) -> Unit,
     onDebugModeChange: (Boolean) -> Unit,
     onAutoBypassSomeoneElseChange: (Boolean) -> Unit,
@@ -66,7 +81,9 @@ fun SettingsScreen(
     onPreferredAppChange: (RideApp) -> Unit,
     onMapProviderChange: (MapProvider) -> Unit,
     onGoogleMapsApiKeyChange: (String) -> Unit,
+    onShakeToReportChange: (Boolean) -> Unit,
     onOpenGuide: () -> Unit,
+    onReportProblem: () -> Unit,
     onBack: () -> Unit
 ) {
     var showOverlayDurationDialog by remember { mutableStateOf(false) }
@@ -205,6 +222,21 @@ fun SettingsScreen(
                     title = "How to use Automata",
                     description = "Replay the intro guide",
                     onClick = onOpenGuide
+                )
+            }
+            item {
+                SettingsClickable(
+                    title = "Report a problem",
+                    description = "Send the developer details of a failed run",
+                    onClick = onReportProblem
+                )
+            }
+            item {
+                SettingsToggle(
+                    title = "Shake to report",
+                    description = "Shake your phone anywhere in the app to open the report screen",
+                    checked = shakeToReport,
+                    onCheckedChange = onShakeToReportChange
                 )
             }
 
@@ -467,15 +499,29 @@ private fun GoogleMapsApiKeyInput(
     onApiKeyChange: (String) -> Unit
 ) {
     var showHelpDialog by remember { mutableStateOf(false) }
+    var showTestDialog by remember { mutableStateOf(false) }
+    // Edits stay local until Save. Keying on the stored value resets the
+    // draft (and hides the Save button) once the save lands.
+    var draft by remember(apiKey) { mutableStateOf(apiKey) }
+    var justSaved by remember { mutableStateOf(false) }
+    val isDirty = draft.trim() != apiKey
 
     Column(modifier = Modifier.padding(vertical = 8.dp)) {
         OutlinedTextField(
-            value = apiKey,
-            onValueChange = onApiKeyChange,
+            value = draft,
+            onValueChange = {
+                draft = it
+                justSaved = false
+            },
             label = { Text("Google Maps API Key") },
             placeholder = { Text("Paste your API key here") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
+            supportingText = when {
+                isDirty -> ({ Text("Not saved yet") })
+                justSaved -> ({ Text("Key saved") })
+                else -> null
+            },
             trailingIcon = {
                 IconButton(onClick = { showHelpDialog = true }) {
                     Icon(
@@ -484,6 +530,32 @@ private fun GoogleMapsApiKeyInput(
                     )
                 }
             }
+        )
+        Row(
+            modifier = Modifier.padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (isDirty) {
+                Button(onClick = {
+                    onApiKeyChange(draft.trim())
+                    justSaved = true
+                }) {
+                    Text("Save")
+                }
+            }
+            OutlinedButton(
+                onClick = { showTestDialog = true },
+                enabled = draft.isNotBlank()
+            ) {
+                Text("Test key")
+            }
+        }
+    }
+
+    if (showTestDialog) {
+        ApiKeyTestDialog(
+            apiKey = draft.trim(),
+            onDismiss = { showTestDialog = false }
         )
     }
 
@@ -550,6 +622,256 @@ private fun GoogleMapsApiKeyInput(
             }
         )
     }
+}
+
+private enum class KeyTestStatus { PENDING, OK, FAILED }
+
+/**
+ * Loads a tiny live map with the given key and reports whether the two APIs
+ * the app needs actually work: Maps JavaScript API (map tiles render) and
+ * Places API (one autocomplete query succeeds). Uses the same WebView + JS
+ * setup as the real map picker, so a passing test means the picker will work.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun ApiKeyTestDialog(
+    apiKey: String,
+    onDismiss: () -> Unit
+) {
+    var mapStatus by remember { mutableStateOf(KeyTestStatus.PENDING) }
+    var placesStatus by remember { mutableStateOf(KeyTestStatus.PENDING) }
+    var failureHint by remember { mutableStateOf<String?>(null) }
+
+    // Never spin forever: whatever has not reported in 20s is a failure.
+    LaunchedEffect(Unit) {
+        delay(20_000)
+        if (mapStatus == KeyTestStatus.PENDING) {
+            mapStatus = KeyTestStatus.FAILED
+            if (failureHint == null) {
+                failureHint = "Timed out. Check your internet connection and the key."
+            }
+        }
+        if (placesStatus == KeyTestStatus.PENDING) {
+            placesStatus = KeyTestStatus.FAILED
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Testing API key") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(150.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            settings.allowContentAccess = false
+                            settings.allowFileAccess = false
+                            settings.allowFileAccessFromFileURLs = false
+                            settings.allowUniversalAccessFromFileURLs = false
+
+                            addJavascriptInterface(object {
+                                @JavascriptInterface
+                                fun onMapOk() {
+                                    mapStatus = KeyTestStatus.OK
+                                }
+
+                                @JavascriptInterface
+                                fun onAuthFail() {
+                                    mapStatus = KeyTestStatus.FAILED
+                                    placesStatus = KeyTestStatus.FAILED
+                                    failureHint = "Google rejected this key. Check the key and make sure " +
+                                        "Maps JavaScript API is enabled. New keys and restriction " +
+                                        "changes can take a few minutes to activate."
+                                }
+
+                                @JavascriptInterface
+                                fun onPlacesResult(status: String, ok: Boolean) {
+                                    placesStatus = if (ok) KeyTestStatus.OK else KeyTestStatus.FAILED
+                                    if (!ok && failureHint == null) {
+                                        failureHint = if (status == "REQUEST_DENIED") {
+                                            "Places API is not enabled for this key. Enable it in Google Cloud Console."
+                                        } else {
+                                            "Search test failed: $status"
+                                        }
+                                    }
+                                }
+
+                                @JavascriptInterface
+                                fun onScriptError() {
+                                    mapStatus = KeyTestStatus.FAILED
+                                    placesStatus = KeyTestStatus.FAILED
+                                    if (failureHint == null) {
+                                        failureHint = "Could not load Google Maps. Check your internet connection."
+                                    }
+                                }
+                            }, "Android")
+
+                            webChromeClient = object : android.webkit.WebChromeClient() {
+                                override fun onConsoleMessage(msg: android.webkit.ConsoleMessage?): Boolean {
+                                    android.util.Log.d("ApiKeyTest", "JS: ${msg?.message()} [${msg?.sourceId()}:${msg?.lineNumber()}]")
+                                    return true
+                                }
+                            }
+                            webViewClient = object : android.webkit.WebViewClient() {
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: android.webkit.WebResourceRequest?,
+                                    error: android.webkit.WebResourceError?
+                                ) {
+                                    android.util.Log.e("ApiKeyTest", "WebView error: ${error?.description} (${error?.errorCode}), url=${request?.url}")
+                                }
+                            }
+
+                            loadDataWithBaseURL(
+                                "https://maps.googleapis.com",
+                                buildKeyTestHtml(apiKey),
+                                "text/html", "UTF-8", null
+                            )
+                        }
+                    },
+                    onRelease = { it.destroy() }
+                )
+
+                KeyTestStatusRow("Map (Maps JavaScript API)", mapStatus)
+                KeyTestStatusRow("Search (Places API)", placesStatus)
+
+                if (mapStatus == KeyTestStatus.OK && placesStatus == KeyTestStatus.OK) {
+                    Text(
+                        "Key works. You are good to go.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                failureHint?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done")
+            }
+        }
+    )
+}
+
+@Composable
+private fun KeyTestStatusRow(label: String, status: KeyTestStatus) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        when (status) {
+            KeyTestStatus.PENDING -> CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp
+            )
+            KeyTestStatus.OK -> Icon(
+                Icons.Default.Check,
+                contentDescription = "Working",
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.primary
+            )
+            KeyTestStatus.FAILED -> Icon(
+                Icons.Default.Close,
+                contentDescription = "Failed",
+                modifier = Modifier.size(18.dp),
+                tint = MaterialTheme.colorScheme.error
+            )
+        }
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+private fun buildKeyTestHtml(apiKey: String): String {
+    // API keys are alphanumeric plus _ and -; strip anything else before
+    // interpolating into HTML.
+    val safeKey = apiKey.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+    return """
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<style>html, body { width: 100%; height: 100%; margin: 0; padding: 0; }</style>
+</head>
+<body>
+<div id="map"></div>
+<script>
+  // Google calls this global when the key is invalid or unauthorized
+  window.gm_authFailure = function() { Android.onAuthFail(); };
+  var mapReported = false;
+
+  function initTest() {
+    // Places does not need a rendered map; test it right away so the two
+    // status rows are independent signals.
+    testPlaces();
+    buildMapWhenSized(0);
+  }
+
+  // The WebView loads this page before the dialog lays it out, so the
+  // viewport can be 0x0 at first. Constructing the map into a 0-height div
+  // renders nothing and tilesloaded never fires (the white-square bug).
+  // Poll until the viewport has a real size, then size the div in explicit
+  // pixels, same as the main picker page does.
+  function buildMapWhenSized(attempt) {
+    var w = window.innerWidth, h = window.innerHeight;
+    if ((w < 10 || h < 10) && attempt < 100) {
+      setTimeout(function() { buildMapWhenSized(attempt + 1); }, 100);
+      return;
+    }
+    try {
+      var mapDiv = document.getElementById('map');
+      mapDiv.style.width = w + 'px';
+      mapDiv.style.height = h + 'px';
+      var map = new google.maps.Map(mapDiv, {
+        center: { lat: 6.9271, lng: 79.8612 },
+        zoom: 12,
+        disableDefaultUI: true,
+        gestureHandling: 'none'
+      });
+      var mapOk = function() {
+        if (mapReported) return;
+        mapReported = true;
+        Android.onMapOk();
+      };
+      // idle fires more reliably than tilesloaded in small WebViews;
+      // accept whichever comes first
+      google.maps.event.addListenerOnce(map, 'tilesloaded', mapOk);
+      google.maps.event.addListenerOnce(map, 'idle', mapOk);
+    } catch (e) {
+      console.log('KEYTEST map error: ' + e.message);
+      Android.onScriptError();
+    }
+  }
+
+  function testPlaces() {
+    try {
+      var svc = new google.maps.places.AutocompleteService();
+      svc.getPlacePredictions({ input: 'Colombo' }, function(predictions, status) {
+        Android.onPlacesResult(String(status), status === 'OK' || status === 'ZERO_RESULTS');
+      });
+    } catch (e) {
+      console.log('KEYTEST places error: ' + e.message);
+      Android.onPlacesResult('EXCEPTION', false);
+    }
+  }
+</script>
+<script src="https://maps.googleapis.com/maps/api/js?key=$safeKey&libraries=places&callback=initTest"
+        onerror="Android.onScriptError()"></script>
+</body>
+</html>
+""".trimIndent()
 }
 
 @Composable

@@ -100,6 +100,11 @@ class AutomationEngine(private val service: AutomataAccessibilityService) {
             ActionExecutor.pressBack(service)
             kotlinx.coroutines.delay(300)
             ActionExecutor.pressHome(service)
+        },
+        onHardFailure = { stepName, reason ->
+            // Grab the failing screen (screenshot + UI tree) for the
+            // user-initiated problem report before back-out hides it
+            com.jayathu.automata.diagnostics.DiagnosticsCollector.captureFailure(service, stepName, reason)
         }
     )
 

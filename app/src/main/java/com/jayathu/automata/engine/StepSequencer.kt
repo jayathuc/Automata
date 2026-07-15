@@ -2,6 +2,7 @@ package com.jayathu.automata.engine
 
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
+import com.jayathu.automata.diagnostics.DiagnosticsCollector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,7 +12,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 class StepSequencer(
     private val rootProvider: () -> AccessibilityNodeInfo?,
-    private val onBackOut: suspend () -> Unit
+    private val onBackOut: suspend () -> Unit,
+    // Invoked on a hard (run-ending) failure BEFORE back-out recovery, while
+    // the failing screen is still in front. Used to capture diagnostics.
+    private val onHardFailure: suspend (stepName: String, reason: String) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val TAG = "StepSequencer"
@@ -62,30 +66,36 @@ class StepSequencer(
                 is StepOutcome.Success -> {
                     _state.value = AutomationState.StepComplete(step.name, index, steps.size)
                     Log.i(TAG, "Step ${step.name} completed successfully")
+                    DiagnosticsCollector.recordStep(index, steps.size, step.name, "OK")
                     if (step.delayAfterMs > 0) {
                         delay(step.delayAfterMs)
                     }
                 }
                 is StepOutcome.Skipped -> {
                     Log.i(TAG, "Step ${step.name} skipped: ${stepResult.reason}")
+                    DiagnosticsCollector.recordStep(index, steps.size, step.name, "SKIPPED", stepResult.reason)
                     _state.value = AutomationState.StepComplete(step.name, index, steps.size)
                 }
                 is StepOutcome.Failed -> {
                     if (step.softFailKey != null) {
                         Log.w(TAG, "Step ${step.name} soft-failed (${step.softFailKey}): ${stepResult.reason}")
+                        DiagnosticsCollector.recordStep(index, steps.size, step.name, "SOFT-FAILED", stepResult.reason)
                         context.failedSoftChains.add(step.softFailKey)
                         context.collectedData[step.softFailKey] = stepResult.reason
                         _state.value = AutomationState.StepComplete(step.name, index, steps.size)
                         continue
                     }
                     Log.e(TAG, "Step ${step.name} failed: ${stepResult.reason}")
+                    DiagnosticsCollector.recordStep(index, steps.size, step.name, "FAILED", stepResult.reason)
                     _state.value = AutomationState.Error(step.name, stepResult.reason, false)
+                    captureFailureDiagnostics(step.name, stepResult.reason)
                     attemptBackOut()
                     return AutomationResult.Failed(step.name, stepResult.reason, context.collectedData)
                 }
                 is StepOutcome.TimedOut -> {
                     if (step.softFailKey != null) {
                         Log.w(TAG, "Step ${step.name} soft-timed-out (${step.softFailKey})")
+                        DiagnosticsCollector.recordStep(index, steps.size, step.name, "SOFT-TIMEOUT")
                         context.failedSoftChains.add(step.softFailKey)
                         context.collectedData[step.softFailKey] =
                             "Timed out after ${step.timeoutMs}ms at ${step.name}"
@@ -93,7 +103,9 @@ class StepSequencer(
                         continue
                     }
                     Log.e(TAG, "Step ${step.name} timed out")
+                    DiagnosticsCollector.recordStep(index, steps.size, step.name, "TIMED OUT", "after ${step.timeoutMs}ms")
                     _state.value = AutomationState.Error(step.name, "Timed out waiting for UI", true)
+                    captureFailureDiagnostics(step.name, "Timed out after ${step.timeoutMs}ms")
                     attemptBackOut()
                     return AutomationResult.Failed(step.name, "Timed out after ${step.timeoutMs}ms", context.collectedData)
                 }
@@ -171,6 +183,15 @@ class StepSequencer(
             onBackOut()
         } catch (e: Exception) {
             Log.e(TAG, "Back-out failed", e)
+        }
+    }
+
+    /** Diagnostics capture must never turn a failed run into a crashed one. */
+    private suspend fun captureFailureDiagnostics(stepName: String, reason: String) {
+        try {
+            onHardFailure(stepName, reason)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failure diagnostics capture failed", e)
         }
     }
 

@@ -23,6 +23,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_MAP_PROVIDER = "map_provider"
         private const val KEY_GOOGLE_MAPS_API_KEY = "google_maps_api_key"
         private const val KEY_HAS_SEEN_ONBOARDING = "has_seen_onboarding"
+        private const val KEY_SHAKE_TO_REPORT = "shake_to_report"
     }
 
     private val prefs: SharedPreferences =
@@ -91,4 +92,8 @@ class PreferencesManager(context: Context) {
     var hasSeenOnboarding: Boolean
         get() = prefs.getBoolean(KEY_HAS_SEEN_ONBOARDING, false)
         set(value) = prefs.edit().putBoolean(KEY_HAS_SEEN_ONBOARDING, value).apply()
+
+    var shakeToReport: Boolean
+        get() = prefs.getBoolean(KEY_SHAKE_TO_REPORT, false)
+        set(value) = prefs.edit().putBoolean(KEY_SHAKE_TO_REPORT, value).apply()
 }

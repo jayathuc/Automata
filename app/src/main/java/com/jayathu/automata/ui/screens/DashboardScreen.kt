@@ -106,7 +106,8 @@ fun DashboardScreen(
     onEnableAccessibility: () -> Unit,
     onEnableNotificationAccess: () -> Unit = {},
     onDumpUi: () -> Unit,
-    onSettingsClick: () -> Unit
+    onSettingsClick: () -> Unit,
+    onReportProblem: () -> Unit = {}
 ) {
     var pendingConfig by remember { mutableStateOf<TaskConfig?>(null) }
     var dontShowAgain by remember { mutableStateOf(false) }
@@ -479,7 +480,11 @@ fun DashboardScreen(
             // Result banner
             AnimatedVisibility(visible = automationState.result != null && !automationState.isRunning) {
                 automationState.result?.let { result ->
-                    ResultBanner(result = result, onDismiss = onClearResult)
+                    ResultBanner(
+                        result = result,
+                        onDismiss = onClearResult,
+                        onReport = onReportProblem
+                    )
                 }
             }
 
@@ -645,7 +650,11 @@ fun DashboardScreen(
 }
 
 @Composable
-private fun ResultBanner(result: AutomationResult, onDismiss: () -> Unit) {
+private fun ResultBanner(
+    result: AutomationResult,
+    onDismiss: () -> Unit,
+    onReport: () -> Unit = {}
+) {
     val info = when (result) {
         is AutomationResult.Success -> {
             val pickMe = result.data["pickme_price"]
@@ -691,18 +700,30 @@ private fun ResultBanner(result: AutomationResult, onDismiss: () -> Unit) {
             .padding(horizontal = 16.dp, vertical = 8.dp),
         colors = CardDefaults.cardColors(containerColor = info.containerColor)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(info.title, style = MaterialTheme.typography.labelLarge, color = info.contentColor)
-                Text(info.message, style = MaterialTheme.typography.bodySmall, color = info.contentColor)
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(info.title, style = MaterialTheme.typography.labelLarge, color = info.contentColor)
+                    Text(info.message, style = MaterialTheme.typography.bodySmall, color = info.contentColor)
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = info.contentColor)
+                }
             }
-            IconButton(onClick = onDismiss) {
-                Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = info.contentColor)
+            if (result is AutomationResult.Failed) {
+                TextButton(
+                    onClick = onReport,
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .padding(end = 8.dp, bottom = 4.dp)
+                ) {
+                    Text("Report this problem", color = info.contentColor)
+                }
             }
         }
     }

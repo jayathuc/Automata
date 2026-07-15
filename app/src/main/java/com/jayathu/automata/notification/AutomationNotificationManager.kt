@@ -90,7 +90,7 @@ class AutomationNotificationManager(private val context: Context) {
                     "${friendly.message}\n${friendly.suggestion}"
                 else
                     friendly.message
-                showHighPriority(friendly.title, body)
+                showHighPriority(friendly.title, body, withReportAction = true)
             }
             is AutomationState.Done -> {
                 dismiss() // Remove progress notification
@@ -147,8 +147,10 @@ class AutomationNotificationManager(private val context: Context) {
 
     /**
      * Show a high-priority notification for errors/aborts so the user actually sees it.
+     * With [withReportAction], adds a "Report" button that opens the
+     * problem-report screen in the app.
      */
-    private fun showHighPriority(title: String, text: String) {
+    private fun showHighPriority(title: String, text: String, withReportAction: Boolean = false) {
         val pendingIntent = PendingIntent.getActivity(
             context,
             0,
@@ -164,6 +166,20 @@ class AutomationNotificationManager(private val context: Context) {
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+
+        if (withReportAction) {
+            val reportIntent = PendingIntent.getActivity(
+                context,
+                1, // distinct request code so it doesn't collide with the content intent
+                Intent(context, MainActivity::class.java).apply {
+                    putExtra(MainActivity.EXTRA_OPEN_REPORT, true)
+                    // A fresh task so the extra is always delivered via onCreate
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            builder.addAction(0, "Report", reportIntent)
+        }
 
         notificationManager.notify(RESULT_NOTIFICATION_ID, builder.build())
     }

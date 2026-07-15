@@ -18,10 +18,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.navArgument
 import com.jayathu.automata.data.model.TaskConfig
 import com.jayathu.automata.data.model.swapped
+import com.jayathu.automata.diagnostics.ShakeDetector
 import com.jayathu.automata.ui.MainViewModel
 import com.jayathu.automata.ui.screens.DashboardScreen
 import com.jayathu.automata.ui.screens.MapPickerScreen
 import com.jayathu.automata.ui.screens.OnboardingScreen
+import com.jayathu.automata.ui.screens.ReportProblemScreen
 import com.jayathu.automata.ui.screens.SettingsScreen
 import com.jayathu.automata.ui.screens.TaskConfigScreen
 import kotlinx.coroutines.launch
@@ -33,6 +35,7 @@ object Routes {
     const val EDIT_TASK = "task/edit/{taskId}"
     const val SETTINGS = "settings"
     const val MAP_PICKER = "map_picker/{fieldKey}"
+    const val REPORT = "report"
 
     fun onboarding(fromSettings: Boolean) = "onboarding?fromSettings=$fromSettings"
     fun editTask(taskId: Long) = "task/edit/$taskId"
@@ -42,7 +45,8 @@ object Routes {
 @Composable
 fun AutomataNavGraph(
     navController: NavHostController,
-    viewModel: MainViewModel
+    viewModel: MainViewModel,
+    openReportSignal: Int = 0
 ) {
     // Show the onboarding guide on first launch only; afterwards go straight
     // to the dashboard. The flag is read once at ViewModel construction.
@@ -50,6 +54,23 @@ fun AutomataNavGraph(
         Routes.DASHBOARD
     else
         Routes.onboarding(fromSettings = false)
+
+    // Bumped by MainActivity when the failure notification's "Report"
+    // action is tapped (covers both cold start and already-open cases)
+    LaunchedEffect(openReportSignal) {
+        if (openReportSignal > 0 && navController.currentDestination?.route != Routes.REPORT) {
+            navController.navigate(Routes.REPORT)
+        }
+    }
+
+    // Opt-in shake gesture: shaking the phone anywhere in the app opens the
+    // report screen (Instagram style)
+    val shakeToReport by viewModel.shakeToReport.collectAsState()
+    ShakeToReportEffect(enabled = shakeToReport) {
+        if (navController.currentDestination?.route != Routes.REPORT) {
+            navController.navigate(Routes.REPORT)
+        }
+    }
 
     NavHost(navController = navController, startDestination = startDestination) {
         composable(
@@ -126,7 +147,8 @@ fun AutomataNavGraph(
                 onEnableAccessibility = { viewModel.openAccessibilitySettings() },
                 onEnableNotificationAccess = { viewModel.openNotificationAccessSettings() },
                 onDumpUi = { viewModel.dumpCurrentUi() },
-                onSettingsClick = { navController.navigate(Routes.SETTINGS) }
+                onSettingsClick = { navController.navigate(Routes.SETTINGS) },
+                onReportProblem = { navController.navigate(Routes.REPORT) }
             )
         }
 
@@ -298,6 +320,7 @@ fun AutomataNavGraph(
             val preferredApp by viewModel.preferredApp.collectAsState()
             val mapProvider by viewModel.mapProvider.collectAsState()
             val googleMapsApiKey by viewModel.googleMapsApiKey.collectAsState()
+            val shakeToReportEnabled by viewModel.shakeToReport.collectAsState()
             SettingsScreen(
                 autoEnableLocation = autoEnableLocation,
                 debugMode = debugMode,
@@ -310,6 +333,7 @@ fun AutomataNavGraph(
                 preferredApp = preferredApp,
                 mapProvider = mapProvider,
                 googleMapsApiKey = googleMapsApiKey,
+                shakeToReport = shakeToReportEnabled,
                 onAutoEnableLocationChange = { viewModel.setAutoEnableLocation(it) },
                 onDebugModeChange = { viewModel.setDebugMode(it) },
                 onAutoBypassSomeoneElseChange = { viewModel.setAutoBypassSomeoneElse(it) },
@@ -321,9 +345,40 @@ fun AutomataNavGraph(
                 onPreferredAppChange = { viewModel.setPreferredApp(it) },
                 onMapProviderChange = { viewModel.setMapProvider(it) },
                 onGoogleMapsApiKeyChange = { viewModel.setGoogleMapsApiKey(it) },
+                onShakeToReportChange = { viewModel.setShakeToReport(it) },
                 onOpenGuide = { navController.navigate(Routes.onboarding(fromSettings = true)) },
+                onReportProblem = { navController.navigate(Routes.REPORT) },
                 onBack = { navController.popBackStack() }
             )
         }
+
+        composable(Routes.REPORT) {
+            ReportProblemScreen(
+                onBack = { navController.popBackStack() }
+            )
+        }
+    }
+}
+
+/**
+ * Registers an accelerometer listener while [enabled] and fires [onShake]
+ * on a hard shake. Kept at the nav-graph level so it works on any screen.
+ */
+@Composable
+private fun ShakeToReportEffect(enabled: Boolean, onShake: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val currentOnShake = androidx.compose.runtime.rememberUpdatedState(onShake)
+    androidx.compose.runtime.DisposableEffect(enabled) {
+        if (!enabled) return@DisposableEffect onDispose { }
+        val sensorManager = context.getSystemService(android.content.Context.SENSOR_SERVICE)
+            as android.hardware.SensorManager
+        val accelerometer = sensorManager.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+        val detector = ShakeDetector { currentOnShake.value() }
+        if (accelerometer != null) {
+            sensorManager.registerListener(
+                detector, accelerometer, android.hardware.SensorManager.SENSOR_DELAY_UI
+            )
+        }
+        onDispose { sensorManager.unregisterListener(detector) }
     }
 }
