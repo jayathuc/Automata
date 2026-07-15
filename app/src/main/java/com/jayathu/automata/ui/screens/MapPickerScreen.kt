@@ -1,9 +1,21 @@
 @file:Suppress("DEPRECATION")
 package com.jayathu.automata.ui.screens
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.preference.PreferenceManager
 import android.view.MotionEvent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -30,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -53,7 +68,9 @@ import android.annotation.SuppressLint
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.core.content.ContextCompat
 import com.google.openlocationcode.OpenLocationCode
+import com.jayathu.automata.R
 import com.jayathu.automata.data.model.MapProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -88,9 +105,15 @@ fun MapPickerScreen(
     onLocationPicked: (plusCode: String) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     var selectedLat by remember { mutableStateOf<Double?>(null) }
     var selectedLng by remember { mutableStateOf<Double?>(null) }
+
+    // "My location" blue dot state
+    var myLocationLat by remember { mutableStateOf<Double?>(null) }
+    var myLocationLng by remember { mutableStateOf<Double?>(null) }
+    var isLocating by remember { mutableStateOf(false) }
     // Flag to suppress re-search when setting searchQuery programmatically
     var suppressSearch by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -109,6 +132,35 @@ fun MapPickerScreen(
     // Google Places search functions — set by GoogleMapView when WebView is ready
     var googleSearch by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var googleResolvePlace by remember { mutableStateOf<((String) -> Unit)?>(null) }
+
+    // Fetch a location fix, then center the map and drop the blue dot on it
+    val locateMe: () -> Unit = {
+        isLocating = true
+        fetchCurrentLocation(context) { location ->
+            isLocating = false
+            if (location != null) {
+                myLocationLat = location.latitude
+                myLocationLng = location.longitude
+                moveMapTo?.invoke(location.latitude, location.longitude)
+            } else {
+                scope.launch {
+                    snackbarHostState.showSnackbar("Could not get your location. Check that location is turned on.")
+                }
+            }
+        }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.any { it }) {
+            locateMe()
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar("Location permission is needed to show your position on the map.")
+            }
+        }
+    }
 
     // Fall back to OSM if Google Maps selected but no API key
     val effectiveProvider = if (mapProvider == MapProvider.GOOGLE_MAPS && googleMapsApiKey.isBlank()) {
@@ -137,14 +189,48 @@ fun MapPickerScreen(
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
         floatingActionButton = {
-            if (selectedLat != null && selectedLng != null) {
-                FloatingActionButton(
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                // Google Maps style "center on me" button
+                SmallFloatingActionButton(
                     onClick = {
-                        val plusCode = OpenLocationCode.encode(selectedLat!!, selectedLng!!, 11)
-                        onLocationPicked(plusCode)
-                    }
+                        if (!isLocating) {
+                            val granted = hasLocationPermission(context)
+                            if (granted) {
+                                locateMe()
+                            } else {
+                                locationPermissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION
+                                    )
+                                )
+                            }
+                        }
+                    },
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    contentColor = MaterialTheme.colorScheme.primary
                 ) {
-                    Icon(Icons.Default.Check, contentDescription = "Confirm location")
+                    if (isLocating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(Icons.Default.MyLocation, contentDescription = "My location")
+                    }
+                }
+                if (selectedLat != null && selectedLng != null) {
+                    FloatingActionButton(
+                        onClick = {
+                            val plusCode = OpenLocationCode.encode(selectedLat!!, selectedLng!!, 11)
+                            onLocationPicked(plusCode)
+                        }
+                    ) {
+                        Icon(Icons.Default.Check, contentDescription = "Confirm location")
+                    }
                 }
             }
         }
@@ -160,6 +246,8 @@ fun MapPickerScreen(
                     OsmMapView(
                         selectedLat = selectedLat,
                         selectedLng = selectedLng,
+                        myLocationLat = myLocationLat,
+                        myLocationLng = myLocationLng,
                         onLocationSelected = { lat, lng ->
                             selectedLat = lat
                             selectedLng = lng
@@ -176,6 +264,8 @@ fun MapPickerScreen(
                         apiKey = googleMapsApiKey,
                         selectedLat = selectedLat,
                         selectedLng = selectedLng,
+                        myLocationLat = myLocationLat,
+                        myLocationLng = myLocationLng,
                         onLocationSelected = { lat, lng ->
                             selectedLat = lat
                             selectedLng = lng
@@ -355,6 +445,69 @@ fun MapPickerScreen(
     }
 }
 
+private fun hasLocationPermission(context: Context): Boolean {
+    return ContextCompat.checkSelfPermission(
+        context, Manifest.permission.ACCESS_FINE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED ||
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+}
+
+/**
+ * One-shot device location using the framework LocationManager (no Play
+ * Services dependency). Delivers on the main thread. A recent last-known fix
+ * is returned immediately; otherwise a fresh fix is requested with a 15s
+ * timeout, falling back to any stale last-known fix, then null.
+ * Caller must hold a location permission.
+ */
+@SuppressLint("MissingPermission")
+private fun fetchCurrentLocation(context: Context, onResult: (Location?) -> Unit) {
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+    val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+        .filter { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
+
+    val lastKnown = providers
+        .mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
+        .maxByOrNull { it.time }
+
+    // Fresh enough to use directly: instant response, no GPS wait
+    if (lastKnown != null && System.currentTimeMillis() - lastKnown.time < 2 * 60_000L) {
+        onResult(lastKnown)
+        return
+    }
+
+    val provider = providers.firstOrNull()
+    if (provider == null) {
+        // Location services are off entirely
+        onResult(lastKnown)
+        return
+    }
+
+    var delivered = false
+    val deliver: (Location?) -> Unit = { location ->
+        if (!delivered) {
+            delivered = true
+            onResult(location ?: lastKnown)
+        }
+    }
+
+    val listener = LocationListener { location -> deliver(location) }
+    val handler = Handler(Looper.getMainLooper())
+    handler.postDelayed({
+        runCatching { lm.removeUpdates(listener) }
+        deliver(null)
+    }, 15_000L)
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        lm.getCurrentLocation(provider, null, context.mainExecutor) { location ->
+            deliver(location)
+        }
+    } else {
+        lm.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+    }
+}
+
 private suspend fun searchNominatim(query: String): List<SearchResult> = withContext(Dispatchers.IO) {
     val encoded = URLEncoder.encode(query, "UTF-8")
     val url = "https://nominatim.openstreetmap.org/search?q=$encoded&format=json&limit=5&countrycodes=lk"
@@ -387,6 +540,8 @@ private suspend fun searchNominatim(query: String): List<SearchResult> = withCon
 private fun OsmMapView(
     selectedLat: Double?,
     selectedLng: Double?,
+    myLocationLat: Double?,
+    myLocationLng: Double?,
     onLocationSelected: (Double, Double) -> Unit,
     onMapReady: ((Double, Double) -> Unit) -> Unit
 ) {
@@ -399,6 +554,7 @@ private fun OsmMapView(
 
     var mapView by remember { mutableStateOf<MapView?>(null) }
     var currentMarker by remember { mutableStateOf<OsmMarker?>(null) }
+    var myLocationMarker by remember { mutableStateOf<OsmMarker?>(null) }
 
     // Expose move function to parent
     LaunchedEffect(mapView) {
@@ -453,6 +609,21 @@ private fun OsmMapView(
                 currentMarker = marker
                 view.invalidate()
             }
+            // "You are here" blue dot
+            if (myLocationLat != null && myLocationLng != null) {
+                myLocationMarker?.let { view.overlays.remove(it) }
+                val dot = OsmMarker(view).apply {
+                    position = GeoPoint(myLocationLat, myLocationLng)
+                    setAnchor(OsmMarker.ANCHOR_CENTER, OsmMarker.ANCHOR_CENTER)
+                    icon = ContextCompat.getDrawable(view.context, R.drawable.ic_my_location_dot)
+                    setInfoWindow(null)
+                    // Dot is an indicator only; taps should pass through to the map
+                    setOnMarkerClickListener { _, _ -> false }
+                }
+                view.overlays.add(dot)
+                myLocationMarker = dot
+                view.invalidate()
+            }
         }
     )
 
@@ -469,6 +640,8 @@ private fun GoogleMapView(
     apiKey: String,
     selectedLat: Double?,
     selectedLng: Double?,
+    myLocationLat: Double?,
+    myLocationLng: Double?,
     onLocationSelected: (Double, Double) -> Unit,
     onMapReady: ((Double, Double) -> Unit) -> Unit,
     onSearchReady: (search: (String) -> Unit, resolvePlace: (String) -> Unit) -> Unit,
@@ -507,6 +680,15 @@ private fun GoogleMapView(
         if (selectedLat != null && selectedLng != null) {
             webView?.post {
                 webView?.evaluateJavascript("setMarker($selectedLat, $selectedLng)", null)
+            }
+        }
+    }
+
+    // Update the "you are here" blue dot
+    LaunchedEffect(myLocationLat, myLocationLng, webView) {
+        if (myLocationLat != null && myLocationLng != null) {
+            webView?.post {
+                webView?.evaluateJavascript("setMyLocation($myLocationLat, $myLocationLng)", null)
             }
         }
     }
@@ -607,7 +789,7 @@ private fun buildGoogleMapsHtml(apiKey: String, lat: Double, lng: Double, zoom: 
 <div id="map"></div>
 <script src="https://maps.googleapis.com/maps/api/js?key=$apiKey&libraries=places"></script>
 <script>
-  var map, marker, autocompleteService, placesService;
+  var map, marker, myLocMarker, autocompleteService, placesService;
   var mapDiv = document.getElementById('map');
   mapDiv.style.width = window.innerWidth + 'px';
   mapDiv.style.height = window.innerHeight + 'px';
@@ -619,7 +801,13 @@ private fun buildGoogleMapsHtml(apiKey: String, lat: Double, lng: Double, zoom: 
       mapTypeControl: false,
       streetViewControl: false,
       fullscreenControl: false,
-      zoomControl: true
+      // Camera control (new default in Maps JS v3.59+) sits bottom-right
+      // under our FAB stack and only duplicates touch gestures; remove it
+      cameraControl: false,
+      zoomControl: true,
+      // Bottom-left keeps the zoom buttons clear of the FAB stack
+      // (my-location + confirm) that overlays the bottom-right corner
+      zoomControlOptions: { position: google.maps.ControlPosition.LEFT_BOTTOM }
     });
 
     autocompleteService = new google.maps.places.AutocompleteService();
@@ -643,6 +831,23 @@ private fun buildGoogleMapsHtml(apiKey: String, lat: Double, lng: Double, zoom: 
       position: { lat: lat, lng: lng },
       map: map,
       title: 'Selected location'
+    });
+  }
+
+  function setMyLocation(lat, lng) {
+    if (myLocMarker) myLocMarker.setMap(null);
+    myLocMarker = new google.maps.Marker({
+      position: { lat: lat, lng: lng },
+      map: map,
+      clickable: false,
+      icon: {
+        path: google.maps.SymbolPath.CIRCLE,
+        scale: 8,
+        fillColor: '#2E7DFF',
+        fillOpacity: 1,
+        strokeColor: '#FFFFFF',
+        strokeWeight: 2.5
+      }
     });
   }
 
