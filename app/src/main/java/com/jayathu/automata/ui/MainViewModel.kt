@@ -267,19 +267,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        if (!config.enablePickMe && !config.enableUber) {
-            _automationState.value = _automationState.value.copy(
-                result = AutomationResult.Failed("", "No apps enabled for this task. Enable at least one app.", emptyMap())
-            )
-            return
-        }
-
-        // Check if enabled apps are installed
+        // Both ride apps are always used, so both must be installed.
         val errors = mutableListOf<String>()
-        if (config.enablePickMe && !AutomationEngine.isAppInstalled(context, com.jayathu.automata.data.model.RideApp.PICKME.packageName)) {
+        if (!AutomationEngine.isAppInstalled(context, com.jayathu.automata.data.model.RideApp.PICKME.packageName)) {
             errors.add("PickMe is not installed")
         }
-        if (config.enableUber && !AutomationEngine.isAppInstalled(context, com.jayathu.automata.data.model.RideApp.UBER.packageName)) {
+        if (!AutomationEngine.isAppInstalled(context, com.jayathu.automata.data.model.RideApp.UBER.packageName)) {
             errors.add("Uber is not installed")
         }
         if (errors.isNotEmpty()) {

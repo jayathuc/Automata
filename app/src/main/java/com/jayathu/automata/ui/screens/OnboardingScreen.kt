@@ -50,23 +50,23 @@ private val onboardingPages = listOf(
     OnboardingPage(
         icon = Icons.AutoMirrored.Filled.DirectionsBike,
         title = "Welcome to Automata",
-        body = "Automata books PickMe and Uber for you and picks the best ride — " +
+        body = "Automata books PickMe and Uber for you and picks the best ride, " +
             "so you don't have to open both apps and compare fares yourself."
     ),
     OnboardingPage(
         icon = Icons.Default.Bolt,
         title = "Three ways to ride",
-        body = "Cheapest — books the app with the lower fare.\n\n" +
-            "Fastest — books the app with the shorter pickup ETA.\n\n" +
-            "Race — books BOTH apps, keeps whichever confirms a driver first, " +
+        body = "Cheapest books the app with the lower fare.\n\n" +
+            "Fastest books the app with the shorter pickup ETA.\n\n" +
+            "Race books BOTH apps, keeps whichever confirms a driver first, " +
             "and automatically cancels the other."
     ),
     OnboardingPage(
         icon = Icons.Default.Security,
         title = "Two permissions, and why",
-        body = "Accessibility — lets Automata read the ride screens and tap the " +
+        body = "Accessibility lets Automata read the ride screens and tap the " +
             "buttons for you. Nothing is sent anywhere; it all stays on your phone.\n\n" +
-            "Notification access — only used in Race mode, so Automata can tell " +
+            "Notification access is only used in Race mode, so Automata can tell " +
             "which app got you a driver first."
     ),
     OnboardingPage(
@@ -74,7 +74,7 @@ private val onboardingPages = listOf(
         title = "Running a task",
         body = "Create a task with your pickup, destination and a mode, then tap the " +
             "▶ button.\n\n" +
-            "While it runs, don't touch the screen — Automata is driving. " +
+            "While it runs, don't touch the screen. Automata is driving. " +
             "Need to stop? Use the floating stop button that appears on top."
     ),
     OnboardingPage(
@@ -82,7 +82,7 @@ private val onboardingPages = listOf(
         title = "Good to know",
         body = "Automata is a personal-use tool. It isn't affiliated with Uber or " +
             "PickMe and may conflict with their terms of service.\n\n" +
-            "Automated taps place REAL bookings — keep an eye on your first few " +
+            "Automated taps place REAL bookings. Keep an eye on your first few " +
             "runs until you trust it."
     )
 )

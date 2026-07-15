@@ -78,6 +78,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.jayathu.automata.data.model.DecisionMode
 import com.jayathu.automata.data.model.TaskConfig
 import com.jayathu.automata.data.model.swapped
 import com.jayathu.automata.engine.AutomationResult
@@ -307,7 +308,7 @@ fun DashboardScreen(
                         Icon(
                             Icons.Default.Warning,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onErrorContainer
+                            tint = MaterialTheme.colorScheme.error
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
@@ -322,10 +323,14 @@ fun DashboardScreen(
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )
                         }
+                        // Blue action button: the card tint plus the red icon
+                        // carry the severity; the button stays the app's standard
+                        // primary action so tapping looks consistent everywhere.
                         Button(
                             onClick = onEnableAccessibility,
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
                             )
                         ) {
                             Text("Enable")
@@ -370,10 +375,13 @@ fun DashboardScreen(
                                 color = MaterialTheme.colorScheme.onTertiaryContainer
                             )
                         }
+                        // Same blue action button as the accessibility banner,
+                        // so both prompts share one consistent Enable action.
                         Button(
                             onClick = onEnableNotificationAccess,
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.tertiary
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
                             )
                         ) {
                             Text("Enable")
@@ -406,7 +414,7 @@ fun DashboardScreen(
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
                             text = if (dumpCountdown > 0)
-                                "Dumping UI in ${dumpCountdown}s — switch to the target app now!"
+                                "Dumping UI in ${dumpCountdown}s. Switch to the target app now!"
                             else
                                 "Dumping UI tree... Check Logcat with tag 'UiInspector'",
                             style = MaterialTheme.typography.labelLarge,
@@ -900,29 +908,15 @@ private fun TaskCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.height(4.dp))
-                Row {
-                    if (config.enablePickMe) {
-                        Text(
-                            text = "PickMe",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    if (config.enablePickMe && config.enableUber) {
-                        Text(
-                            text = " + ",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (config.enableUber) {
-                        Text(
-                            text = "Uber",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
+                Text(
+                    text = when (config.decisionMode) {
+                        DecisionMode.CHEAPEST -> "Cheapest"
+                        DecisionMode.FASTEST -> "Fastest"
+                        DecisionMode.RACE -> "Race"
+                    },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
             Spacer(modifier = Modifier.width(8.dp))
             FloatingActionButton(

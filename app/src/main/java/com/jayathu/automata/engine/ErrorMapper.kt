@@ -141,7 +141,7 @@ object ErrorMapper {
         // Uber booking-fallback: cancellation failed. A real request may be active.
         if (reason.startsWith("UBER_FALLBACK_CANCEL_FAILED")) {
             return Pair(
-                "Open Uber now — a request may be active.",
+                "Open Uber now. A request may be active.",
                 "Uber price was read via the booking fallback, but cancellation could not be confirmed. Open Uber immediately and manually cancel any active ride request to avoid being charged."
             )
         }
@@ -185,7 +185,7 @@ object ErrorMapper {
         // unintended ride.
         if (reason.startsWith("RACE_UBER_BOOKING_FAILED")) {
             return Pair(
-                "Uber booking failed — cancelled PickMe.",
+                "Uber booking failed, so PickMe was cancelled.",
                 "Uber didn't complete its booking flow, so we cancelled PickMe to avoid an unintended ride. If PickMe may still be active, open PickMe and cancel manually."
             )
         }
@@ -201,7 +201,7 @@ object ErrorMapper {
         // Race mode: loser's PickMe ride could not be cancelled automatically.
         if (reason.startsWith("RACE_CANCEL_FAILED_PICKME")) {
             return Pair(
-                "Open PickMe now — a request may be active.",
+                "Open PickMe now. A request may be active.",
                 "We couldn't confirm cancellation on PickMe. Open PickMe immediately and cancel any active ride to avoid being charged."
             )
         }
@@ -209,7 +209,7 @@ object ErrorMapper {
         // Race mode: loser's Uber ride could not be cancelled automatically.
         if (reason.startsWith("RACE_CANCEL_FAILED_UBER")) {
             return Pair(
-                "Open Uber now — a request may be active.",
+                "Open Uber now. A request may be active.",
                 "We couldn't confirm cancellation on Uber. Open Uber immediately and cancel any active ride to avoid being charged."
             )
         }

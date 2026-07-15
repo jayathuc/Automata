@@ -51,11 +51,9 @@ class RideOrchestrator(
      * 3. Re-opens the winning app and books the ride
      */
     fun buildSteps(config: TaskConfig): List<AutomationStep> {
-        Log.i(TAG, "Building steps: enablePickMe=${config.enablePickMe}, enableUber=${config.enableUber}, mode=${config.decisionMode}")
+        Log.i(TAG, "Building steps: mode=${config.decisionMode}")
 
-        // Race mode only makes sense when both apps are enabled — otherwise
-        // there's nothing to race against. Fall through to the single-app path.
-        if (config.decisionMode == DecisionMode.RACE && config.enablePickMe && config.enableUber) {
+        if (config.decisionMode == DecisionMode.RACE) {
             return buildRaceSteps(config)
         }
 
@@ -63,53 +61,36 @@ class RideOrchestrator(
 
         val pickup = config.pickupAddress
 
-        // Phase 0a: Warm up both apps (launch briefly to trigger process creation)
-        if (config.enablePickMe && config.enableUber) {
-            steps.add(warmUpApps(config))
-        }
+        // Phase 0a: Warm up the second app (launch briefly to trigger process creation)
+        steps.add(warmUpApps())
 
         // Phase 0b: Force-close both apps so they start from a clean state
-        steps.add(forceCloseApps(config))
+        steps.add(forceCloseApps())
 
         // Phase 1: Read prices from both apps
-        if (config.enablePickMe) {
-            steps.addAll(PickMeScript.buildSteps(context, config.destinationAddress, config.rideType, pickup))
-            steps.add(returnToHome())
-        }
-
-        if (config.enableUber) {
-            steps.addAll(UberScript.buildSteps(context, config.destinationAddress, config.rideType, pickup))
-            steps.add(returnToHome())
-        }
+        steps.addAll(PickMeScript.buildSteps(context, config.destinationAddress, config.rideType, pickup))
+        steps.add(returnToHome())
+        steps.addAll(UberScript.buildSteps(context, config.destinationAddress, config.rideType, pickup))
+        steps.add(returnToHome())
 
         // Phase 2: Compare prices
-        if (config.enablePickMe && config.enableUber) {
-            steps.add(comparePrices(config.decisionMode))
-        } else if (config.enablePickMe) {
-            steps.add(setWinner(RideApp.PICKME))
-        } else {
-            steps.add(setWinner(RideApp.UBER))
-        }
+        steps.add(comparePrices(config.decisionMode))
 
         // Phase 3: Book the winner
         // The comparison overlay auto-dismisses after 8s and is hidden during
         // screenshots so it doesn't interfere with OCR-based booking taps.
-        if (config.enablePickMe) {
-            steps.addAll(buildConditionalBookingSteps(
-                RideApp.PICKME,
-                PickMeScript.buildQuickBookingSteps(context)
-            ))
-        }
-        if (config.enableUber) {
-            steps.addAll(buildConditionalBookingSteps(
-                RideApp.UBER,
-                UberScript.buildQuickBookingSteps(context, config.rideType, config.destinationAddress, autoBypassSomeoneElse)
-            ))
-        }
+        steps.addAll(buildConditionalBookingSteps(
+            RideApp.PICKME,
+            PickMeScript.buildQuickBookingSteps(context)
+        ))
+        steps.addAll(buildConditionalBookingSteps(
+            RideApp.UBER,
+            UberScript.buildQuickBookingSteps(context, config.rideType, config.destinationAddress, autoBypassSomeoneElse)
+        ))
 
         // Phase 4: Auto-close apps after booking (if enabled)
         if (autoCloseApps) {
-            steps.add(closeAppsAfterBooking(config))
+            steps.add(closeAppsAfterBooking())
         }
 
         return steps
@@ -184,7 +165,7 @@ class RideOrchestrator(
      * Only the second app benefits — the first app cold-starts regardless.
      * PickMe runs first, so we warm up Uber (and vice versa).
      */
-    private fun warmUpApps(config: TaskConfig) = AutomationStep(
+    private fun warmUpApps() = AutomationStep(
         name = "Warm up second app",
         waitCondition = { true },
         timeoutMs = 8_000,
@@ -192,8 +173,7 @@ class RideOrchestrator(
             val service = AutomataAccessibilityService.instance.value
             if (service != null) {
                 // PickMe runs first in the script, so warm up Uber (the second app)
-                // If only one app is enabled, this step is skipped entirely (see buildSteps)
-                val secondApp = if (config.enablePickMe) RideApp.UBER else RideApp.PICKME
+                val secondApp = RideApp.UBER
                 Log.i(TAG, "Warming up ${secondApp.displayName} (runs second)")
                 AutomationEngine.launchApp(context, secondApp.packageName)
                 kotlinx.coroutines.delay(1500)
@@ -210,18 +190,14 @@ class RideOrchestrator(
     /**
      * Force-close PickMe and Uber so they start fresh from their home screens.
      */
-    private fun forceCloseApps(config: TaskConfig) = AutomationStep(
+    private fun forceCloseApps() = AutomationStep(
         name = "Force-close apps",
         waitCondition = { true },
         timeoutMs = 5_000,
         delayAfterMs = 1500,
         action = { _, _ ->
-            if (config.enablePickMe) {
-                AutomationEngine.forceCloseApp(context, RideApp.PICKME.packageName)
-            }
-            if (config.enableUber) {
-                AutomationEngine.forceCloseApp(context, RideApp.UBER.packageName)
-            }
+            AutomationEngine.forceCloseApp(context, RideApp.PICKME.packageName)
+            AutomationEngine.forceCloseApp(context, RideApp.UBER.packageName)
             // Press home to ensure the launcher is the active window.
             // Without this, rootInActiveWindow may return null after killing processes,
             // causing the next step to timeout waiting for a root node.
@@ -229,7 +205,7 @@ class RideOrchestrator(
             if (service != null) {
                 com.jayathu.automata.engine.ActionExecutor.pressHome(service)
             }
-            Log.i(TAG, "Force-closed enabled apps, ready for fresh start")
+            Log.i(TAG, "Force-closed apps, ready for fresh start")
             StepResult.Success
         }
     )
@@ -250,32 +226,16 @@ class RideOrchestrator(
         }
     )
 
-    private fun closeAppsAfterBooking(config: TaskConfig) = AutomationStep(
+    private fun closeAppsAfterBooking() = AutomationStep(
         name = "Close apps after booking",
         waitCondition = { true },
         timeoutMs = 5_000,
         delayBeforeMs = 3000,
         action = { _, _ ->
-            if (config.enablePickMe) {
-                AutomationEngine.forceCloseApp(context, RideApp.PICKME.packageName)
-            }
-            if (config.enableUber) {
-                AutomationEngine.forceCloseApp(context, RideApp.UBER.packageName)
-            }
+            AutomationEngine.forceCloseApp(context, RideApp.PICKME.packageName)
+            AutomationEngine.forceCloseApp(context, RideApp.UBER.packageName)
             Log.i(TAG, "Auto-closed apps after booking")
             StepResult.Success
-        }
-    )
-
-    private fun setWinner(app: RideApp) = AutomationStep(
-        name = "Set winner: ${app.displayName}",
-        waitCondition = { true },
-        timeoutMs = 2_000,
-        action = { _, stepContext ->
-            stepContext.collectedData["winner"] = app.displayName
-            Log.i(TAG, "Only ${app.displayName} enabled, setting as winner")
-            onComparisonReady?.invoke(stepContext.collectedData.toMap())
-            StepResult.SuccessWithData("winner", app.displayName)
         }
     )
 
@@ -429,8 +389,8 @@ class RideOrchestrator(
         steps.add(raceArmNotificationWatcher())
 
         // Phase 0b/0c: warm up + force-close (reuse existing helpers).
-        steps.add(warmUpApps(config))
-        steps.add(forceCloseApps(config))
+        steps.add(warmUpApps())
+        steps.add(forceCloseApps())
 
         val pickup = config.pickupAddress
 

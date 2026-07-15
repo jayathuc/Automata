@@ -24,7 +24,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -73,11 +72,9 @@ fun TaskConfigScreen(
         }
     }
     var rideType by rememberSaveable { mutableStateOf(existingConfig?.rideType ?: "Bike") }
-    var enablePickMe by rememberSaveable { mutableStateOf(existingConfig?.enablePickMe ?: true) }
-    var enableUber by rememberSaveable { mutableStateOf(existingConfig?.enableUber ?: true) }
     var decisionMode by rememberSaveable { mutableStateOf(existingConfig?.decisionMode ?: DecisionMode.CHEAPEST) }
     val isEditing = existingConfig != null
-    val isValid = name.isNotBlank() && destination.isNotBlank() && (enablePickMe || enableUber)
+    val isValid = name.isNotBlank() && destination.isNotBlank()
 
     Scaffold(
         topBar = {
@@ -104,7 +101,7 @@ fun TaskConfigScreen(
                     }
                 }
             )
-        }
+        },
     ) { padding ->
         Column(
             modifier = Modifier
@@ -171,25 +168,6 @@ fun TaskConfigScreen(
                 }
             }
 
-            // App toggles
-            Text("Apps to Compare", style = MaterialTheme.typography.titleMedium)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("PickMe", style = MaterialTheme.typography.bodyLarge)
-                Switch(checked = enablePickMe, onCheckedChange = { enablePickMe = it })
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Uber", style = MaterialTheme.typography.bodyLarge)
-                Switch(checked = enableUber, onCheckedChange = { enableUber = it })
-            }
-
             // Decision mode
             Text("Decision Mode", style = MaterialTheme.typography.titleMedium)
             val modes = listOf(DecisionMode.CHEAPEST, DecisionMode.FASTEST, DecisionMode.RACE)
@@ -214,10 +192,15 @@ fun TaskConfigScreen(
                 text = when (decisionMode) {
                     DecisionMode.CHEAPEST -> "Compares fares across apps and books the lower one."
                     DecisionMode.FASTEST -> "Compares predicted wait times and books the faster one."
-                    DecisionMode.RACE -> "Books both apps — first driver match wins, the other is auto-cancelled."
+                    DecisionMode.RACE -> "Books both apps. First driver match wins; the other is auto-cancelled."
                 },
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                // Reserve two lines of height regardless of which mode is
+                // selected. The longest description wraps to two lines, so a
+                // fixed two-line box keeps the button below from shifting when
+                // the mode changes, without pinning it to the bottom.
+                minLines = 2
             )
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -228,22 +211,23 @@ fun TaskConfigScreen(
                     // the form (sortOrder, roundTrip) carry over unchanged.
                     // Building from scratch was resetting sortOrder to 0,
                     // which pushed edited tasks below any task with a
-                    // negative sortOrder — the "moved down after edit" bug.
+                    // negative sortOrder (the "moved down after edit" bug).
+                    // enablePickMe/enableUber are forced true: the app-toggle
+                    // UI was removed and both apps are always used, so saves
+                    // heal any old task that had a flag switched off.
                     val saved = existingConfig?.copy(
                         name = name.trim(),
                         pickupAddress = pickup.trim(),
                         destinationAddress = destination.trim(),
                         rideType = rideType,
-                        enablePickMe = enablePickMe,
-                        enableUber = enableUber,
+                        enablePickMe = true,
+                        enableUber = true,
                         decisionMode = decisionMode
                     ) ?: TaskConfig(
                         name = name.trim(),
                         pickupAddress = pickup.trim(),
                         destinationAddress = destination.trim(),
                         rideType = rideType,
-                        enablePickMe = enablePickMe,
-                        enableUber = enableUber,
                         decisionMode = decisionMode
                     )
                     onSave(saved)

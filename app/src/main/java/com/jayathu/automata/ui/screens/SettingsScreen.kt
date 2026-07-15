@@ -367,7 +367,7 @@ internal fun decisionModeLabel(mode: DecisionMode): String = when (mode) {
 internal fun decisionModeSubtitle(mode: DecisionMode): String = when (mode) {
     DecisionMode.CHEAPEST -> "Compares fares across apps and books the lower one."
     DecisionMode.FASTEST -> "Compares predicted wait times and books the faster one."
-    DecisionMode.RACE -> "Books both apps — first driver match wins, the other is auto-cancelled."
+    DecisionMode.RACE -> "Books both apps. First driver match wins; the other is auto-cancelled."
 }
 
 @Composable
@@ -516,7 +516,7 @@ private fun GoogleMapsApiKeyInput(
                     Text("8. Search and enable: Maps JavaScript API")
                     Text("9. Search and enable: Places API")
                     Text(
-                        "Both are needed — Maps JavaScript API renders the map, Places API powers location search.",
+                        "Both are needed: Maps JavaScript API renders the map, Places API powers location search.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -530,7 +530,7 @@ private fun GoogleMapsApiKeyInput(
                     Text("11. Under Application restrictions, select Don't restrict key (recommended for this app)")
                     Text("12. Under API restrictions, select Restrict key and check only Maps JavaScript API and Places API")
                     Text(
-                        "Do NOT set Application restrictions to \"Android apps\" — the map runs inside a WebView, which won't match Android app restrictions.",
+                        "Do NOT set Application restrictions to \"Android apps\". The map runs inside a WebView, which won't match Android app restrictions.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )

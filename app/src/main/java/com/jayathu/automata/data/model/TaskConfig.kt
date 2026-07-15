@@ -10,6 +10,9 @@ data class TaskConfig(
     val pickupAddress: String,
     val destinationAddress: String,
     val rideType: String = "Bike",
+    // Always true since the per-app toggles were removed from the task form.
+    // Kept only so the Room schema stays at version 3 (dropping columns would
+    // need a table-recreate migration on minSdk 26). No behavioral meaning.
     val enablePickMe: Boolean = true,
     val enableUber: Boolean = true,
     val decisionMode: DecisionMode = DecisionMode.CHEAPEST,
