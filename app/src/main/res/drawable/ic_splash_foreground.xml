@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Splash screen icon: the Waypoint A glyph. Same geometry as the launcher
+     foreground; the splash system masks it to a circle over
+     windowSplashScreenIconBackgroundColor (brand blue). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="120"
+    android:viewportHeight="120">
+    <group
+        android:scaleX="0.58"
+        android:scaleY="0.58"
+        android:pivotX="60"
+        android:pivotY="60">
+        <path
+            android:pathData="M28,100 L60,28 L92,100"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="20"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M56.35,36.22 L53.5,42.62 M49.85,50.84 L47.01,57.24 M43.35,65.46 L40.51,71.86 M36.86,80.08 L34.02,86.48 M30.36,94.7 L28,100"
+            android:strokeColor="#1B6EF3"
+            android:strokeWidth="3.5"
+            android:strokeLineCap="round"
+            android:strokeAlpha="0.9" />
+        <path
+            android:pathData="M63.65,36.22 L66.5,42.62 M70.15,50.84 L72.99,57.24 M76.65,65.46 L79.49,71.86 M83.14,80.08 L85.98,86.48 M89.64,94.7 L92,100"
+            android:strokeColor="#1B6EF3"
+            android:strokeWidth="3.5"
+            android:strokeLineCap="round"
+            android:strokeAlpha="0.9" />
+        <path
+            android:pathData="M60,24 m-9,0 a9,9 0 1,1 18,0 a9,9 0 1,1 -18,0"
+            android:fillColor="#FFC300" />
+        <path
+            android:pathData="M60,24 m-3.5,0 a3.5,3.5 0 1,1 7,0 a3.5,3.5 0 1,1 -7,0"
+            android:fillColor="#0E1B33" />
+    </group>
+</vector>

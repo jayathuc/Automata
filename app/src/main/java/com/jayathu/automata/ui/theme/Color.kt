@@ -2,57 +2,71 @@ package com.jayathu.automata.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val Primary = Color(0xFF1B6EF3)
+// ============================================================================
+// Signal Navy palette
+//
+// Deep navy anchors the top bar and hero surfaces (primaryContainer), a bright
+// blue does the tapping and pressing (primary), and the logo's amber is the
+// highlight accent (tertiary). Derived from the approved Waypoint A logo:
+// navy #0E1B33, blue #2E7DFF, amber #FFC300.
+//
+// Note: primaryContainer is intentionally the dark navy (not a light tint) so
+// the top app bar reads as the branded navy surface with white content.
+// ============================================================================
+
+// --- Light ---
+val Primary = Color(0xFF2E7DFF)
 val OnPrimary = Color(0xFFFFFFFF)
-val PrimaryContainer = Color(0xFFD6E3FF)
-val OnPrimaryContainer = Color(0xFF001B3E)
+val PrimaryContainer = Color(0xFF0E1B33)
+val OnPrimaryContainer = Color(0xFFFFFFFF)
 
-val Secondary = Color(0xFF565F71)
+val Secondary = Color(0xFF4A5568)
 val OnSecondary = Color(0xFFFFFFFF)
-val SecondaryContainer = Color(0xFFDAE2F9)
-val OnSecondaryContainer = Color(0xFF131C2B)
+val SecondaryContainer = Color(0xFFDCE4F3)
+val OnSecondaryContainer = Color(0xFF1A2433)
 
-val Tertiary = Color(0xFF6E5676)
+// Amber accent (Race mode, waiting highlights).
+val Tertiary = Color(0xFF8A6D00)
 val OnTertiary = Color(0xFFFFFFFF)
-val TertiaryContainer = Color(0xFFF8D8FF)
-val OnTertiaryContainer = Color(0xFF271430)
+val TertiaryContainer = Color(0xFFFFE9A8)
+val OnTertiaryContainer = Color(0xFF3A2E05)
 
 val Error = Color(0xFFBA1A1A)
 val OnError = Color(0xFFFFFFFF)
 val ErrorContainer = Color(0xFFFFDAD6)
 val OnErrorContainer = Color(0xFF410002)
 
-val Background = Color(0xFFF9F9FF)
-val OnBackground = Color(0xFF191C20)
-val Surface = Color(0xFFF9F9FF)
-val OnSurface = Color(0xFF191C20)
-val SurfaceVariant = Color(0xFFE0E2EC)
-val OnSurfaceVariant = Color(0xFF44474E)
+val Background = Color(0xFFF5F7FB)
+val OnBackground = Color(0xFF131722)
+val Surface = Color(0xFFF5F7FB)
+val OnSurface = Color(0xFF131722)
+val SurfaceVariant = Color(0xFFE2E7F0)
+val OnSurfaceVariant = Color(0xFF454B57)
 
-// Dark theme
-val DarkPrimary = Color(0xFFAAC7FF)
-val DarkOnPrimary = Color(0xFF002F65)
-val DarkPrimaryContainer = Color(0xFF00458E)
-val DarkOnPrimaryContainer = Color(0xFFD6E3FF)
+// --- Dark ---
+val DarkPrimary = Color(0xFF4C8DFF)
+val DarkOnPrimary = Color(0xFFFFFFFF)
+val DarkPrimaryContainer = Color(0xFF13233F)
+val DarkOnPrimaryContainer = Color(0xFFFFFFFF)
 
-val DarkSecondary = Color(0xFFBEC6DC)
-val DarkOnSecondary = Color(0xFF283141)
-val DarkSecondaryContainer = Color(0xFF3E4759)
-val DarkOnSecondaryContainer = Color(0xFFDAE2F9)
+val DarkSecondary = Color(0xFFB8C4D8)
+val DarkOnSecondary = Color(0xFF212C3B)
+val DarkSecondaryContainer = Color(0xFF2C3646)
+val DarkOnSecondaryContainer = Color(0xFFDCE4F3)
 
-val DarkTertiary = Color(0xFFDBBDE2)
-val DarkOnTertiary = Color(0xFF3D2846)
-val DarkTertiaryContainer = Color(0xFF553F5D)
-val DarkOnTertiaryContainer = Color(0xFFF8D8FF)
+val DarkTertiary = Color(0xFFFFC300)
+val DarkOnTertiary = Color(0xFF3A2E05)
+val DarkTertiaryContainer = Color(0xFF574400)
+val DarkOnTertiaryContainer = Color(0xFFFFE08A)
 
 val DarkError = Color(0xFFFFB4AB)
 val DarkOnError = Color(0xFF690005)
 val DarkErrorContainer = Color(0xFF93000A)
 val DarkOnErrorContainer = Color(0xFFFFDAD6)
 
-val DarkBackground = Color(0xFF111318)
-val DarkOnBackground = Color(0xFFE2E2E9)
-val DarkSurface = Color(0xFF111318)
-val DarkOnSurface = Color(0xFFE2E2E9)
-val DarkSurfaceVariant = Color(0xFF44474E)
-val DarkOnSurfaceVariant = Color(0xFFC4C6D0)
+val DarkBackground = Color(0xFF0A0E16)
+val DarkOnBackground = Color(0xFFE7ECF5)
+val DarkSurface = Color(0xFF0A0E16)
+val DarkOnSurface = Color(0xFFE7ECF5)
+val DarkSurfaceVariant = Color(0xFF414754)
+val DarkOnSurfaceVariant = Color(0xFFC1C7D3)

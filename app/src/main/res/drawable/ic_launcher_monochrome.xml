@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon (monochrome) layer: the Waypoint A silhouette only.
+     The system supplies the tint, so this is road plus destination dot in a
+     single color. The road apex is lowered and the dot lifted so the two
+     shapes stay visually separate once they share one color (in the full
+     color icon the yellow dot sits on the white road and reads by hue). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="120"
+    android:viewportHeight="120">
+    <group
+        android:scaleX="0.58"
+        android:scaleY="0.58"
+        android:pivotX="60"
+        android:pivotY="60">
+        <path
+            android:pathData="M28,104 L60,36 L92,104"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="20"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M60,14 m-7.5,0 a7.5,7.5 0 1,1 15,0 a7.5,7.5 0 1,1 -15,0"
+            android:fillColor="#FFFFFF" />
+    </group>
+</vector>

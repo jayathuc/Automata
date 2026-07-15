@@ -63,7 +63,10 @@ private val DarkColorScheme = darkColorScheme(
 @Composable
 fun AutomataTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    // Dynamic (Material You) color is OFF so the Signal Navy brand palette
+    // always applies. With it on, Android 12+ would recolor the app from the
+    // user's wallpaper and the brand identity would never show.
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colorScheme = when {
