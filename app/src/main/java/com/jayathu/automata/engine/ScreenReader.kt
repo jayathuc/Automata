@@ -216,4 +216,107 @@ object ScreenReader {
             it.text.contains(query, ignoreCase = true)
         }
     }
+
+    // Fractions of screen height used when the keyboard top can't be read.
+    // 0.30 reproduces the old hardcoded 700px lower bound on a 2340px device,
+    // and 0.64 reproduces the old 1500px upper bound. Expressing them as
+    // fractions makes them scale to any resolution instead of only the one
+    // they were originally tuned on.
+    private const val RESULTS_TOP_FRACTION = 0.30f
+    private const val RESULTS_BOTTOM_FRACTION = 0.64f
+
+    /**
+     * The vertical band where address search suggestions appear: below the
+     * input fields and above the keyboard.
+     *
+     * Both edges are anchored to real UI when possible so the band scales to
+     * any screen: the top is the bottom of the lowest input field ([minTop]),
+     * the bottom is the keyboard's top edge. Fixed fractions of screen height
+     * are only a fallback, because input-field chrome has a roughly constant
+     * density-scaled height, so a fraction tuned on a tall phone lands too low
+     * on a short one and clips the first result (the ZTE destination bug).
+     */
+    fun searchResultsBand(service: AccessibilityService, minTop: Int? = null): IntRange {
+        val (_, screenHeight) = ActionExecutor.getScreenSize(service)
+        val top = minTop?.takeIf { it > 0 } ?: (screenHeight * RESULTS_TOP_FRACTION).toInt()
+        val keyboardTop = (service as? com.jayathu.automata.service.AutomataAccessibilityService)
+            ?.getKeyboardTop()
+        val bottom = keyboardTop?.takeIf { it > top }
+            ?: (screenHeight * RESULTS_BOTTOM_FRACTION).toInt()
+        return top..bottom
+    }
+
+    /**
+     * Bottom Y of the lowest editable field on screen, or null if none are
+     * exposed. Used as the top of the search-results band so suggestions are
+     * matched relative to the fields rather than a fixed pixel offset.
+     */
+    fun inputFieldsBottom(root: android.view.accessibility.AccessibilityNodeInfo?): Int? {
+        root ?: return null
+        return NodeFinder.findAllNodesRecursive(root) { it.isEditable }
+            .mapNotNull { node ->
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.height() > 0) r.bottom else null
+            }
+            .maxOrNull()
+    }
+
+    // The three QWERTY rows joined, for detecting when OCR has read a keyboard
+    // row as a "result" (e.g. "QWERTYUIOP"). A candidate whose letters are a
+    // run of this string is a keyboard row, not an address.
+    private const val KEYBOARD_ROWS = "QWERTYUIOPASDFGHJKLZXCVBNM"
+
+    /** True if the block text looks like a row of keyboard keys. */
+    fun isLikelyKeyboardRow(text: String): Boolean {
+        val letters = text.uppercase().filter { it.isLetter() }
+        // Short strings can coincidentally be substrings; require a real run.
+        return letters.length >= 4 && KEYBOARD_ROWS.contains(letters)
+    }
+
+    /**
+     * Address-suggestion candidates from an OCR pass: blocks inside the
+     * results band, long enough to be an address, not a known UI label, and
+     * not a keyboard row. Sorted top to bottom (PickMe ranks the best match
+     * first). Centralizes filtering that was duplicated with a hardcoded pixel
+     * band across the PickMe flow.
+     */
+    fun searchResultCandidates(
+        service: AccessibilityService,
+        ocr: OcrResult,
+        skipTexts: Set<String>,
+        minTop: Int? = null
+    ): List<OcrTextBlock> {
+        val band = searchResultsBand(service, minTop)
+
+        // Y-ranges of blocks that ARE a skip label. OCR often splits a
+        // multi-word label ("Saved addresses", "Set location on map") into
+        // separate blocks, leaving the trailing word ("addresses", "on map")
+        // as a tappable candidate that no skip word matches. Excluding every
+        // block whose center sits on a skip label's row removes those
+        // leftovers, so those rows are never selected as a result.
+        val skipRows = ocr.blocks.mapNotNull { b ->
+            val r = b.bounds ?: return@mapNotNull null
+            if (skipTexts.any { b.text.contains(it, ignoreCase = true) }) r else null
+        }
+
+        return ocr.blocks
+            .filter { block ->
+                val b = block.bounds ?: return@filter false
+                b.top in band &&
+                    block.text.length > 3 &&
+                    !isLikelyKeyboardRow(block.text) &&
+                    skipTexts.none { block.text.contains(it, ignoreCase = true) } &&
+                    skipRows.none { row -> b.centerY() in row.top..row.bottom }
+            }
+            .sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
+    }
+
+    /** True if any address suggestion is currently visible. */
+    fun hasSearchSuggestions(
+        service: AccessibilityService,
+        ocr: OcrResult,
+        skipTexts: Set<String>,
+        minTop: Int? = null
+    ): Boolean = searchResultCandidates(service, ocr, skipTexts, minTop).isNotEmpty()
 }

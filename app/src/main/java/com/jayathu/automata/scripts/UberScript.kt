@@ -89,7 +89,9 @@ object UberScript {
         val steps = mutableListOf(
             verifyAppInstalled(context),
             launchApp(context),
+            SystemDialogs.grantLocationPermissionStep(PACKAGE),
             checkAppSetupComplete(),
+            checkAppLanguage(),
             handleSkipPrompt(),
             tapWhereToField()
         )
@@ -135,7 +137,9 @@ object UberScript {
         val steps = mutableListOf(
             verifyAppInstalled(context),
             launchApp(context),
+            SystemDialogs.grantLocationPermissionStep(PACKAGE),
             checkAppSetupComplete(),
+            checkAppLanguage(),
             handleSkipPrompt(),
             tapWhereToField()
         )
@@ -429,6 +433,26 @@ object UberScript {
                 StepResult.Success
             } else {
                 StepResult.Failure("Failed to launch Uber")
+            }
+        }
+    )
+
+    /**
+     * Fail fast with a clear message if Uber is set to Sinhala or Tamil. The
+     * engine reads screens with ML Kit's Latin OCR, which cannot decode those
+     * scripts, so downstream text hooks would miss. Uber exposes a rich
+     * accessibility tree, so this catches the non-English case reliably.
+     */
+    private fun checkAppLanguage() = AutomationStep(
+        name = "Check Uber language",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 5_000,
+        action = { root, _ ->
+            if (SystemDialogs.isNonEnglishUi(root)) {
+                Log.w(TAG, "Uber appears to be in Sinhala/Tamil")
+                StepResult.Failure("NON_ENGLISH_UI:Uber")
+            } else {
+                StepResult.Skip("Language check passed")
             }
         }
     )

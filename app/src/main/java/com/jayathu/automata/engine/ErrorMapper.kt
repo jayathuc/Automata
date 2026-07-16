@@ -78,6 +78,16 @@ object ErrorMapper {
             )
         }
 
+        // Ride app is in Sinhala/Tamil: OCR (ML Kit Latin) can't read it.
+        if (reason.startsWith("NON_ENGLISH_UI")) {
+            val app = reason.substringAfter(":", "The ride app")
+            return Pair(
+                "$app looks like it is set to Sinhala or Tamil.",
+                "Automata can only read the ride apps in English. Open $app, " +
+                    "switch its language to English in its settings, then try again."
+            )
+        }
+
         // Accessibility service
         if (reason.contains("Accessibility service", true)) {
             return Pair(
@@ -236,7 +246,7 @@ object ErrorMapper {
             stepName.contains("search bar", true) || stepName.contains("Where to", true) ->
                 Pair(
                     "Could not find the search bar.",
-                    "The app may have updated its layout. Try again."
+                    "If the app is in Sinhala or Tamil, switch it to English. Automata needs the ride apps in English. Otherwise the app may have updated its layout; try again."
                 )
             stepName.contains("pickup", true) || stepName.contains("destination", true) || stepName.contains("DROP", true) ->
                 Pair(

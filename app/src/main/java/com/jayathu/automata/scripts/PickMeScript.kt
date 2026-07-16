@@ -83,8 +83,10 @@ object PickMeScript {
         val steps = mutableListOf(
             verifyAppInstalled(context),
             launchApp(context),
+            SystemDialogs.grantLocationPermissionStep(PACKAGE),
             checkAppSetupComplete(),
             waitForHomeScreen(),
+            checkAppLanguage(),
             dismissRatePreviousRidePopup(),
             handleRidesUnavailable(context),
             checkAndEnableLocation(context),
@@ -120,8 +122,10 @@ object PickMeScript {
         val steps = mutableListOf(
             verifyAppInstalled(context),
             launchApp(context),
+            SystemDialogs.grantLocationPermissionStep(PACKAGE),
             checkAppSetupComplete(),
             waitForHomeScreen(),
+            checkAppLanguage(),
             dismissRatePreviousRidePopup(),
             handleRidesUnavailable(context),
             checkAndEnableLocation(context),
@@ -207,6 +211,28 @@ object PickMeScript {
         action = { _, _ ->
             Log.i(TAG, "PickMe home screen detected")
             StepResult.Success
+        }
+    )
+
+    /**
+     * Fail fast with a clear message if PickMe is set to Sinhala or Tamil.
+     * The engine reads screens with ML Kit's Latin OCR, which cannot decode
+     * those scripts, so every downstream text hook would miss. A generic
+     * "opening search failed" leaves the user guessing; this names the cause.
+     * Detection is best-effort (PickMe is Flutter with a sparse tree), so a
+     * clean result only means "no proof of non-English", never a guarantee.
+     */
+    private fun checkAppLanguage() = AutomationStep(
+        name = "Check PickMe language",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 5_000,
+        action = { root, _ ->
+            if (SystemDialogs.isNonEnglishUi(root)) {
+                Log.w(TAG, "PickMe appears to be in Sinhala/Tamil")
+                StepResult.Failure("NON_ENGLISH_UI:PickMe")
+            } else {
+                StepResult.Skip("Language check passed")
+            }
         }
     )
 
@@ -675,20 +701,15 @@ object PickMeScript {
                     SecureLog.verbose(TAG, "Pickup address set: $pickupAddress")
                     // Poll for search suggestions instead of fixed delay
                     val pollStart = System.currentTimeMillis()
-                    val skipTexts = setOf("PICKUP", "DROP", "Saved", "Set location",
+                    val skipTexts = setOf("PICKUP", "DROP", "Saved", "Saved addresses", "Set location", "Set location on map",
                         "Book for", "One way", "Return trip", "Your Location", "Where are you going")
                     while (System.currentTimeMillis() - pollStart < 2500) {
                         val pollOcr = ScreenReader.captureAndRead(service)
-                        if (pollOcr != null) {
-                            val hasSuggestions = pollOcr.blocks.any { block ->
-                                val top = block.bounds?.top ?: 0
-                                top in 700..1500 && block.text.length > 3 &&
-                                skipTexts.none { block.text.contains(it, ignoreCase = true) }
-                            }
-                            if (hasSuggestions) {
-                                Log.i(TAG, "Pickup suggestions appeared after ${System.currentTimeMillis() - pollStart}ms")
-                                break
-                            }
+                        val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
+                        if (pollOcr != null &&
+                            ScreenReader.hasSearchSuggestions(service, pollOcr, skipTexts, fieldsBottom)) {
+                            Log.i(TAG, "Pickup suggestions appeared after ${System.currentTimeMillis() - pollStart}ms")
+                            break
                         }
                         kotlinx.coroutines.delay(300)
                     }
@@ -722,17 +743,11 @@ object PickMeScript {
             if (ocr != null) {
                 SecureLog.verbose(TAG, "Pickup search results OCR: ${ocr.fullText.take(400)}")
 
-                val skipTexts = setOf("PICKUP", "DROP", "Saved", "Set location",
+                val skipTexts = setOf("PICKUP", "DROP", "Saved", "Saved addresses", "Set location", "Set location on map",
                     "Book for", "One way", "Return trip", "Skip", "Done", "GIF",
                     "English", "Your Location", "Where are you going")
-                val resultCandidates = ocr.blocks
-                    .filter { block ->
-                        val top = block.bounds?.top ?: 0
-                        top in 700..1500 &&
-                        block.text.length > 3 &&
-                        skipTexts.none { block.text.contains(it, ignoreCase = true) }
-                    }
-                    .sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
+                val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
+                val resultCandidates = ScreenReader.searchResultCandidates(service, ocr, skipTexts, fieldsBottom)
 
                 val isPlusCodePickup = isPlusCode(pickupAddress)
 
@@ -837,17 +852,15 @@ object PickMeScript {
                     // Require >=2 candidate blocks so a lingering saved-shortcut
                     // row doesn't trick us into exiting before real results render.
                     val pollStart = System.currentTimeMillis()
-                    val skipTexts = setOf("PICKUP", "DROP", "Saved", "Set location",
+                    val skipTexts = setOf("PICKUP", "DROP", "Saved", "Saved addresses", "Set location", "Set location on map",
                         "Book for", "One way", "Return trip", "Your Location", "Where are you going",
                         "Home", "Work", "Office", "Recent", "Favourites", "Favorites", "My places")
                     while (System.currentTimeMillis() - pollStart < 2500) {
                         val pollOcr = ScreenReader.captureAndRead(service)
                         if (pollOcr != null) {
-                            val candidates = pollOcr.blocks.count { block ->
-                                val top = block.bounds?.top ?: 0
-                                top in 700..1500 && block.text.length > 3 &&
-                                skipTexts.none { block.text.contains(it, ignoreCase = true) }
-                            }
+                            val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
+                            val candidates = ScreenReader
+                                .searchResultCandidates(service, pollOcr, skipTexts, fieldsBottom).size
                             if (candidates >= 2) {
                                 Log.i(TAG, "Destination suggestions appeared after ${System.currentTimeMillis() - pollStart}ms ($candidates candidates)")
                                 break
@@ -893,18 +906,14 @@ object PickMeScript {
                 // Filter to blocks in the results area (below DROP field, above keyboard)
                 // Skip UI elements like PICKUP, DROP, Saved, Set location, keyboard keys,
                 // plus saved-location shortcut labels so we don't tap Home/Work rows.
-                val skipTexts = setOf("PICKUP", "DROP", "Saved", "Set location",
+                val skipTexts = setOf("PICKUP", "DROP", "Saved", "Saved addresses", "Set location", "Set location on map",
                     "Book for", "One way", "Return trip", "Skip", "Done", "GIF",
                     "English", "Your Location", "Where are you going",
                     "Home", "Work", "Office", "Recent", "Favourites", "Favorites", "My places")
-                val resultCandidates = ocr.blocks
-                    .filter { block ->
-                        val top = block.bounds?.top ?: 0
-                        top in 700..1500 &&
-                        block.text.length > 3 &&
-                        skipTexts.none { block.text.contains(it, ignoreCase = true) }
-                    }
-                    .sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
+                // Anchor the results band to the bottom of the DROP field so
+                // suggestions just under it are not clipped on short screens.
+                val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
+                val resultCandidates = ScreenReader.searchResultCandidates(service, ocr, skipTexts, fieldsBottom)
 
                 // Always tap the topmost result — PickMe ranks the most relevant match
                 // at the top, and word-matching against a long destination was tapping
@@ -1061,13 +1070,10 @@ object PickMeScript {
                     val pickupResultOcr = ScreenReader.captureAndRead(service)
                     if (pickupResultOcr != null) {
                         val pickupWords = pickupAddress.split(" ").filter { it.length > 2 }
-                        val skipTexts = setOf("PICKUP", "DROP", "Saved", "Set location",
+                        val skipTexts = setOf("PICKUP", "DROP", "Saved", "Saved addresses", "Set location", "Set location on map",
                             "Book for", "One way", "Return trip", "Your Location", "Where are you going")
-                        val candidates = pickupResultOcr.blocks.filter { block ->
-                            val top = block.bounds?.top ?: 0
-                            top in 700..1500 && block.text.length > 3 &&
-                            skipTexts.none { block.text.contains(it, true) }
-                        }.sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
+                        val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
+                        val candidates = ScreenReader.searchResultCandidates(service, pickupResultOcr, skipTexts, fieldsBottom)
 
                         val match = pickupWords.firstNotNullOfOrNull { word ->
                             candidates.find { it.text.contains(word, true) }
@@ -1122,13 +1128,10 @@ object PickMeScript {
             if (destOcr != null) {
                 SecureLog.verbose(TAG, "Destination results: ${destOcr.fullText.take(400)}")
                 val destWords = destination.split(" ").filter { it.length > 2 }
-                val skipTexts = setOf("PICKUP", "DROP", "Saved", "Set location",
+                val skipTexts = setOf("PICKUP", "DROP", "Saved", "Saved addresses", "Set location", "Set location on map",
                     "Book for", "One way", "Return trip", "Your Location", "Where are you going")
-                val candidates = destOcr.blocks.filter { block ->
-                    val top = block.bounds?.top ?: 0
-                    top in 700..1500 && block.text.length > 3 &&
-                    skipTexts.none { block.text.contains(it, true) }
-                }.sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
+                val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
+                val candidates = ScreenReader.searchResultCandidates(service, destOcr, skipTexts, fieldsBottom)
 
                 val match = destWords.firstNotNullOfOrNull { word ->
                     candidates.find { it.text.contains(word, true) }

@@ -2,9 +2,11 @@ package com.jayathu.automata.service
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.graphics.Rect
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.jayathu.automata.engine.AutomationEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,8 +44,14 @@ class AutomataAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        _instance.value = this
+        // Create the engine BEFORE publishing the instance. Observers key off
+        // the instance StateFlow and immediately read getEngine(); with
+        // Dispatchers.Main.immediate, publishing first can synchronously resume
+        // a collector while engine is still null, so it never subscribes to the
+        // engine's state flow and the dashboard step text freezes for the whole
+        // run (banner stuck on "Getting ready" during a race).
         engine = AutomationEngine(this)
+        _instance.value = this
         Log.i(TAG, "Accessibility service connected")
     }
 
@@ -71,4 +79,26 @@ class AutomataAccessibilityService : AccessibilityService() {
     fun getEngine(): AutomationEngine? = engine
 
     fun getRootNode(): AccessibilityNodeInfo? = rootInActiveWindow
+
+    /**
+     * Screen Y of the on-screen keyboard's top edge, or null if no IME window
+     * is currently showing. Used to keep OCR taps from landing on keyboard
+     * keys: absolute pixel bands tuned on one phone put the keyboard's letter
+     * row inside the "search results" band on shorter/lower-density screens.
+     * Requires flagRetrieveInteractiveWindows on the service config.
+     */
+    fun getKeyboardTop(): Int? {
+        return try {
+            windows
+                ?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                ?.let { imeWindow ->
+                    val bounds = Rect()
+                    imeWindow.getBoundsInScreen(bounds)
+                    if (bounds.height() > 0) bounds.top else null
+                }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not read IME window bounds: ${e.message}")
+            null
+        }
+    }
 }
