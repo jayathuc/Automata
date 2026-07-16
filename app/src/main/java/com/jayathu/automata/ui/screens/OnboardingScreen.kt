@@ -67,7 +67,10 @@ private val onboardingPages = listOf(
         body = "Accessibility lets Automata read the ride screens and tap the " +
             "buttons for you. Nothing is sent anywhere; it all stays on your phone.\n\n" +
             "Notification access is only used in Race mode, so Automata can tell " +
-            "which app got you a driver first."
+            "which app got you a driver first.\n\n" +
+            "Toggle greyed out with a \"Restricted setting\" message? Android " +
+            "blocks these for sideloaded apps at first. Open Settings > Apps > " +
+            "Automata, tap the three-dot menu, and choose Allow restricted settings."
     ),
     OnboardingPage(
         icon = Icons.Default.PlayArrow,

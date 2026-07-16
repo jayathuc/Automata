@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- Lets the app ask to be exempt from battery optimization so aggressive
+         OEM power management stops killing the accessibility/notification
+         services in the background. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Declare packages we need to query/launch -->
     <queries>
@@ -39,6 +43,7 @@
         <service
             android:name=".service.AutomataAccessibilityService"
             android:exported="false"
+            android:label="@string/app_name"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -48,9 +53,13 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!-- Label so system screens (Notification access, etc.) show
+             "Automata" instead of the raw package name on OEMs that fall back
+             to it when a service has no label of its own. -->
         <service
             android:name=".notification.RideNotificationListener"
             android:exported="false"
+            android:label="@string/app_name"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />

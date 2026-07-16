@@ -17,6 +17,7 @@ import com.jayathu.automata.data.model.TaskConfig
 import com.jayathu.automata.data.repository.AutomataRepository
 import com.jayathu.automata.diagnostics.DiagnosticsCollector
 import com.jayathu.automata.engine.AutomationEngine
+import com.jayathu.automata.engine.PowerReliability
 import com.jayathu.automata.engine.AutomationResult
 import com.jayathu.automata.engine.AutomationState
 import com.jayathu.automata.notification.AutomationNotificationManager
@@ -40,7 +41,14 @@ data class AutomationUiState(
     val currentStep: String = "",
     val result: AutomationResult? = null,
     val accessibilityEnabled: Boolean = false,
-    val notificationAccessEnabled: Boolean = false
+    val notificationAccessEnabled: Boolean = false,
+    // True when the OS is still battery-optimizing the app (i.e. free to kill
+    // it in the background). Drives the "Improve reliability" banner.
+    val batteryOptimized: Boolean = false,
+    // Decision mode of the task currently running, so the status banner can
+    // show mode-appropriate text (e.g. "Race in progress") without guessing
+    // from internal step names. Null when nothing is running.
+    val runningMode: DecisionMode? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -312,7 +320,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _automationState.value = _automationState.value.copy(
             isRunning = true,
             result = null,
-            currentStep = "Starting..."
+            currentStep = "Starting...",
+            runningMode = config.decisionMode
         )
 
         val showOverlay = _showComparisonOverlay.value
@@ -352,7 +361,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             notificationManager.updateFromState(AutomationState.Idle)
             _automationState.value = _automationState.value.copy(
                 isRunning = false,
-                result = result
+                result = result,
+                runningMode = null
             )
             // Persist the step trace and log snapshot for problem reports
             viewModelScope.launch(Dispatchers.IO) {
@@ -375,7 +385,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         notificationManager.updateFromState(AutomationState.Aborted)
         _automationState.value = _automationState.value.copy(
             isRunning = false,
-            result = AutomationResult.Aborted
+            result = AutomationResult.Aborted,
+            runningMode = null
         )
         // Keep the partial trace: aborted runs are report-worthy too
         // ("I stopped it because it got stuck")
@@ -416,6 +427,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openNotificationAccessSettings() {
         RideNotificationListener.openNotificationAccessSettings(getApplication())
+    }
+
+    /** Whether the user has hidden the reliability banner. */
+    private val _batteryBannerDismissed = MutableStateFlow(preferencesManager.batteryBannerDismissed)
+    val batteryBannerDismissed: StateFlow<Boolean> = _batteryBannerDismissed.asStateFlow()
+
+    fun checkBatteryOptimization(): Boolean {
+        val optimized = !PowerReliability.isIgnoringBatteryOptimizations(getApplication())
+        _automationState.value = _automationState.value.copy(batteryOptimized = optimized)
+        return optimized
+    }
+
+    fun requestDisableBatteryOptimization() {
+        PowerReliability.requestDisableBatteryOptimization(getApplication())
+    }
+
+    fun openBatteryOptimizationSettings() {
+        PowerReliability.openBatteryOptimizationSettings(getApplication())
+    }
+
+    fun dismissBatteryBanner() {
+        preferencesManager.batteryBannerDismissed = true
+        _batteryBannerDismissed.value = true
     }
 
     private val _dumpCountdown = MutableStateFlow(-1)

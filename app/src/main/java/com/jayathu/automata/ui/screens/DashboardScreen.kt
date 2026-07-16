@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Reorder
 import androidx.compose.material.icons.filled.PlayArrow
@@ -107,7 +108,10 @@ fun DashboardScreen(
     onEnableNotificationAccess: () -> Unit = {},
     onDumpUi: () -> Unit,
     onSettingsClick: () -> Unit,
-    onReportProblem: () -> Unit = {}
+    onReportProblem: () -> Unit = {},
+    batteryBannerDismissed: Boolean = false,
+    onFixReliability: () -> Unit = {},
+    onDismissReliability: () -> Unit = {}
 ) {
     var pendingConfig by remember { mutableStateOf<TaskConfig?>(null) }
     var dontShowAgain by remember { mutableStateOf(false) }
@@ -246,7 +250,9 @@ fun DashboardScreen(
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    navigationIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    actionIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer
                 ),
                 actions = {
                     if (reorderMode) {
@@ -391,6 +397,66 @@ fun DashboardScreen(
                 }
             }
 
+            // Reliability banner: shown when the OS is still battery-optimizing
+            // the app (free to kill it in the background, which tears down the
+            // accessibility/notification services). Dismissible, and only
+            // relevant while the required accessibility service is on.
+            AnimatedVisibility(
+                visible = automationState.batteryOptimized &&
+                    !batteryBannerDismissed &&
+                    automationState.accessibilityEnabled
+            ) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.BatteryAlert,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Improve reliability",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                "Stop the system turning off permissions in the background",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        TextButton(onClick = onDismissReliability) {
+                            Text(
+                                "Later",
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        Button(
+                            onClick = onFixReliability,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        ) {
+                            Text("Fix")
+                        }
+                    }
+                }
+            }
+
             // UI dump countdown banner
             AnimatedVisibility(visible = dumpCountdown >= 0) {
                 Card(
@@ -425,16 +491,32 @@ fun DashboardScreen(
                 }
             }
 
-            // Automation status banner. Title is derived from the current
-            // step so race mode users see "Waiting for a winner" during the
-            // 0–180 s watch phase instead of the generic "Automation Running".
+            // Automation status banner. The title reflects the actual running
+            // mode (from runningMode), so a race reads "Race in progress"
+            // throughout instead of the generic "Automation Running". The
+            // subtitle is plain-language: internal step names carry dev-facing
+            // detail and bracket prefixes (e.g. "[Uber] Bring Uber to
+            // foreground") that must never reach the user.
             AnimatedVisibility(visible = automationState.isRunning) {
+                val step = automationState.currentStep
+                val isRace = automationState.runningMode == DecisionMode.RACE
+                val isRaceWaiting = isRace && (
+                    step.contains("Watch for first driver match", ignoreCase = true) ||
+                        step.contains("Show race progress", ignoreCase = true)
+                    )
                 val bannerTitle = when {
-                    automationState.currentStep.contains("Watch for first driver match", ignoreCase = true) ->
-                        "Waiting for a winner"
-                    automationState.currentStep.contains("race", ignoreCase = true) ->
-                        "Race in progress"
+                    isRaceWaiting -> "Waiting for a winner"
+                    isRace -> "Race in progress"
                     else -> "Automation Running"
+                }
+                val bannerSubtitle = when {
+                    isRaceWaiting -> "Both rides booked. Keeping whichever driver accepts first."
+                    step.isBlank() || step == "Starting..." ||
+                        step.contains("Force-close", ignoreCase = true) -> "Getting ready"
+                    step.contains("PickMe", ignoreCase = true) -> "Working in PickMe"
+                    step.contains("Uber", ignoreCase = true) -> "Working in Uber"
+                    step.contains("Compar", ignoreCase = true) -> "Comparing prices"
+                    else -> "Working on your booking"
                 }
                 Card(
                     modifier = Modifier
@@ -461,7 +543,7 @@ fun DashboardScreen(
                                 style = MaterialTheme.typography.labelLarge
                             )
                             Text(
-                                automationState.currentStep,
+                                bannerSubtitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )

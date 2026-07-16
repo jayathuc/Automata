@@ -14,6 +14,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.rememberNavController
 import com.jayathu.automata.ui.MainViewModel
@@ -45,8 +47,15 @@ class MainActivity : ComponentActivity() {
             AutomataTheme {
                 val navController = rememberNavController()
                 val viewModel: MainViewModel = viewModel()
-                viewModel.checkAccessibility()
-                viewModel.checkNotificationAccess()
+                // Re-check on every resume, not just first composition. Users
+                // return here from system Settings after toggling a permission,
+                // and some OEM builds never fire the listener bind signal that
+                // would otherwise refresh the dashboard banners.
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                    viewModel.checkAccessibility()
+                    viewModel.checkNotificationAccess()
+                    viewModel.checkBatteryOptimization()
+                }
                 AutomataNavGraph(
                     navController = navController,
                     viewModel = viewModel,

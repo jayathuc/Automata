@@ -24,6 +24,7 @@ class PreferencesManager(context: Context) {
         private const val KEY_GOOGLE_MAPS_API_KEY = "google_maps_api_key"
         private const val KEY_HAS_SEEN_ONBOARDING = "has_seen_onboarding"
         private const val KEY_SHAKE_TO_REPORT = "shake_to_report"
+        private const val KEY_BATTERY_BANNER_DISMISSED = "battery_banner_dismissed"
     }
 
     private val prefs: SharedPreferences =
@@ -96,4 +97,8 @@ class PreferencesManager(context: Context) {
     var shakeToReport: Boolean
         get() = prefs.getBoolean(KEY_SHAKE_TO_REPORT, false)
         set(value) = prefs.edit().putBoolean(KEY_SHAKE_TO_REPORT, value).apply()
+
+    var batteryBannerDismissed: Boolean
+        get() = prefs.getBoolean(KEY_BATTERY_BANNER_DISMISSED, false)
+        set(value) = prefs.edit().putBoolean(KEY_BATTERY_BANNER_DISMISSED, value).apply()
 }

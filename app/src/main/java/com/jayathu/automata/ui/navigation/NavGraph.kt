@@ -112,6 +112,7 @@ fun AutomataNavGraph(
             val dumpCountdown by viewModel.dumpCountdown.collectAsState()
             val debugMode by viewModel.debugMode.collectAsState()
             val showRunWarning by viewModel.showRunWarning.collectAsState()
+            val batteryBannerDismissed by viewModel.batteryBannerDismissed.collectAsState()
             val highlightTaskId = backStackEntry.savedStateHandle
                 .getStateFlow<Long?>("new_task_id", null)
                 .collectAsState()
@@ -148,7 +149,10 @@ fun AutomataNavGraph(
                 onEnableNotificationAccess = { viewModel.openNotificationAccessSettings() },
                 onDumpUi = { viewModel.dumpCurrentUi() },
                 onSettingsClick = { navController.navigate(Routes.SETTINGS) },
-                onReportProblem = { navController.navigate(Routes.REPORT) }
+                onReportProblem = { navController.navigate(Routes.REPORT) },
+                batteryBannerDismissed = batteryBannerDismissed,
+                onFixReliability = { viewModel.requestDisableBatteryOptimization() },
+                onDismissReliability = { viewModel.dismissBatteryBanner() }
             )
         }
 
@@ -348,6 +352,7 @@ fun AutomataNavGraph(
                 onShakeToReportChange = { viewModel.setShakeToReport(it) },
                 onOpenGuide = { navController.navigate(Routes.onboarding(fromSettings = true)) },
                 onReportProblem = { navController.navigate(Routes.REPORT) },
+                onOpenBatterySettings = { viewModel.openBatteryOptimizationSettings() },
                 onBack = { navController.popBackStack() }
             )
         }

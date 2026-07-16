@@ -84,9 +84,11 @@ fun SettingsScreen(
     onShakeToReportChange: (Boolean) -> Unit,
     onOpenGuide: () -> Unit,
     onReportProblem: () -> Unit,
+    onOpenBatterySettings: () -> Unit = {},
     onBack: () -> Unit
 ) {
     var showOverlayDurationDialog by remember { mutableStateOf(false) }
+    var showReliabilityDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -94,7 +96,9 @@ fun SettingsScreen(
                 title = { Text("Settings") },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    navigationIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    actionIconContentColor = MaterialTheme.colorScheme.onPrimaryContainer
                 ),
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -226,6 +230,13 @@ fun SettingsScreen(
             }
             item {
                 SettingsClickable(
+                    title = "Keeping Automata running",
+                    description = "Fix permissions that turn off on their own",
+                    onClick = { showReliabilityDialog = true }
+                )
+            }
+            item {
+                SettingsClickable(
                     title = "Report a problem",
                     description = "Send the developer details of a failed run",
                     onClick = onReportProblem
@@ -270,6 +281,70 @@ fun SettingsScreen(
             }
         )
     }
+
+    if (showReliabilityDialog) {
+        ReliabilityDialog(
+            onOpenBatterySettings = {
+                onOpenBatterySettings()
+                showReliabilityDialog = false
+            },
+            onDismiss = { showReliabilityDialog = false }
+        )
+    }
+}
+
+/**
+ * Explains why Automata's permissions can turn off on their own on
+ * aggressive OEM devices, and the manual settings that stop it. We can request
+ * the battery-optimization exemption directly; the auto-start and app-lock
+ * settings vary per manufacturer and can only be described.
+ */
+@Composable
+private fun ReliabilityDialog(
+    onOpenBatterySettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Keeping Automata running") },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    "Some phones (often budget or heavily customized ones) shut down " +
+                        "background apps to save battery. When that happens to Automata, " +
+                        "Android turns off its accessibility and notification permissions, " +
+                        "and you have to enable them again.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    "These settings stop it. Names vary by phone brand:",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text("1. Battery optimization: set Automata to Not optimized / Unrestricted.")
+                Text("2. Auto-start / Autolaunch: allow it for Automata (Xiaomi, Oppo, Vivo, ZTE and similar).")
+                Text("3. Recent apps: open the recents screen and lock Automata so it is not cleared.")
+                Text(
+                    "The button below opens the battery setting directly. The others are in " +
+                        "your phone's Settings, usually under Battery or Apps.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onOpenBatterySettings) {
+                Text("Open battery settings")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
 }
 
 @Composable
