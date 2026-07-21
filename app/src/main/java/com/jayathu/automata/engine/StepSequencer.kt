@@ -19,7 +19,10 @@ class StepSequencer(
 ) {
     companion object {
         private const val TAG = "StepSequencer"
-        private const val UI_POLL_INTERVAL_MS = 200L
+        // Tight poll so a step proceeds the moment its screen/condition is
+        // ready, instead of waiting out a fixed interval. Cheap: each poll is
+        // an accessibility-tree read.
+        private const val UI_POLL_INTERVAL_MS = 75L
     }
 
     private val _state = MutableStateFlow<AutomationState>(AutomationState.Idle)

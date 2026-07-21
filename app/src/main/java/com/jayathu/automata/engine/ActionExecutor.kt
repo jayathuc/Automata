@@ -12,6 +12,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.math.abs
 
 object ActionExecutor {
 
@@ -24,6 +25,94 @@ object ActionExecutor {
         }
         val clickable = NodeFinder.findClickableParent(node)
         return clickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
+    }
+
+    // ===== Rapid, readiness-gated detection =====
+    //
+    // These replace the "wait a fixed delay, then tap" pattern. They poll
+    // aggressively for the target and tap the instant it is present AND ready,
+    // where "ready" is confirmed across [stableFrames] consecutive polls so a
+    // button that is still animating in is not tapped early. Fast when the
+    // target appears, still safe when it lags.
+
+    /**
+     * Polls the accessibility tree for a node matching [predicate] and taps it
+     * as soon as it is present, enabled, and stable. Best for apps that expose
+     * a real node tree (e.g. Uber). Returns true if a tap was performed.
+     */
+    suspend fun tapNodeWhenReady(
+        rootProvider: () -> AccessibilityNodeInfo?,
+        predicate: (AccessibilityNodeInfo) -> Boolean,
+        timeoutMs: Long = 8000L,
+        pollMs: Long = 60L,
+        stableFrames: Int = 2
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var stable = 0
+        while (System.currentTimeMillis() < deadline) {
+            val match = rootProvider()?.let { root ->
+                NodeFinder.findNodeRecursive(root) { n -> predicate(n) }
+            }
+            // Ready = present and interactable (clickable itself or via a
+            // clickable ancestor, and enabled).
+            val ready = match != null && match.isEnabled &&
+                (match.isClickable || NodeFinder.findClickableParent(match) != null)
+            if (ready) {
+                stable++
+                if (stable >= stableFrames) return click(match)
+            } else {
+                stable = 0
+            }
+            delay(pollMs)
+        }
+        return false
+    }
+
+    /**
+     * Polls OCR for a text block matching [matcher] and taps its center as soon
+     * as it appears at a stable position across consecutive reads. Needed for
+     * Flutter screens (e.g. PickMe) that do not expose tappable nodes. The OCR
+     * pass is itself the poll interval. Returns true if a tap was performed.
+     */
+    suspend fun tapTextWhenReady(
+        service: AccessibilityService,
+        matcher: (OcrTextBlock) -> Boolean,
+        region: Rect? = null,
+        timeoutMs: Long = 8000L,
+        stableFrames: Int = 2,
+        stableTolerancePx: Int = 15
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastCx = -1
+        var lastCy = -1
+        var stable = 0
+        while (System.currentTimeMillis() < deadline) {
+            val ocr = if (region != null) {
+                ScreenReader.captureAndReadRegion(service, region)
+            } else {
+                ScreenReader.captureAndRead(service)
+            }
+            val bounds = ocr?.blocks?.firstOrNull { it.bounds != null && matcher(it) }?.bounds
+            if (bounds != null) {
+                val cx = bounds.centerX()
+                val cy = bounds.centerY()
+                if (lastCx >= 0 && abs(cx - lastCx) <= stableTolerancePx && abs(cy - lastCy) <= stableTolerancePx) {
+                    stable++
+                } else {
+                    stable = 1
+                }
+                lastCx = cx
+                lastCy = cy
+                if (stable >= stableFrames) {
+                    return tapAtCoordinates(service, cx.toFloat(), cy.toFloat())
+                }
+            } else {
+                stable = 0
+                lastCx = -1
+                lastCy = -1
+            }
+        }
+        return false
     }
 
     fun setText(node: AccessibilityNodeInfo?, text: String): Boolean {
