@@ -36,6 +36,28 @@ object ActionExecutor {
     // target appears, still safe when it lags.
 
     /**
+     * Polls the accessibility tree for a node matching [predicate] and returns
+     * it as soon as it appears, without tapping. Replaces fixed "wait N seconds
+     * for a screen to load" delays. Returns null on timeout.
+     */
+    suspend fun waitForNode(
+        rootProvider: () -> AccessibilityNodeInfo?,
+        timeoutMs: Long = 6000L,
+        pollMs: Long = 75L,
+        predicate: (AccessibilityNodeInfo) -> Boolean
+    ): AccessibilityNodeInfo? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val match = rootProvider()?.let { root ->
+                NodeFinder.findNodeRecursive(root) { n -> predicate(n) }
+            }
+            if (match != null) return match
+            delay(pollMs)
+        }
+        return null
+    }
+
+    /**
      * Polls the accessibility tree for a node matching [predicate] and taps it
      * as soon as it is present, enabled, and stable. Best for apps that expose
      * a real node tree (e.g. Uber). Returns true if a tap was performed.

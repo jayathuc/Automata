@@ -477,24 +477,31 @@ object PickMeScript {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
-            kotlinx.coroutines.delay(2000)
 
-            // Find and tap the location toggle
-            val settingsRoot = service.getRootNode()
-            if (settingsRoot != null) {
-                // Try accessibility: look for the main location toggle (usually a Switch)
-                val toggleNode = NodeFinder.findAllNodesRecursive(settingsRoot) { node ->
-                    node.className?.toString()?.contains("Switch") == true ||
-                    node.className?.toString()?.contains("Toggle") == true
-                }.firstOrNull()
+            // Rapidly wait for the settings screen's toggle instead of a fixed
+            // 2s. The location toggle is a real node (Settings is native), so we
+            // can poll the tree and act the instant it renders.
+            val toggleNode = ActionExecutor.waitForNode(
+                rootProvider = { service.getRootNode() },
+                timeoutMs = 5000
+            ) { node ->
+                node.className?.toString()?.let { it.contains("Switch") || it.contains("Toggle") } == true
+            }
 
+            run {
                 if (toggleNode != null) {
                     val isChecked = toggleNode.isChecked
                     Log.i(TAG, "Found location toggle, checked=$isChecked")
                     if (!isChecked) {
                         ActionExecutor.click(toggleNode)
                         Log.i(TAG, "Toggled location ON via accessibility")
-                        kotlinx.coroutines.delay(1500)
+                        // Rapidly confirm it flipped on instead of a fixed 1.5s.
+                        ActionExecutor.waitForNode(
+                            rootProvider = { service.getRootNode() },
+                            timeoutMs = 3000
+                        ) { n ->
+                            n.className?.toString()?.contains("Switch") == true && n.isChecked
+                        }
                     } else {
                         Log.i(TAG, "Location toggle already ON")
                     }
@@ -540,7 +547,11 @@ object PickMeScript {
             ActionExecutor.pressBack(service)
             kotlinx.coroutines.delay(500)
             AutomationEngine.launchApp(context, PACKAGE)
-            kotlinx.coroutines.delay(3000)
+            // Rapidly wait for PickMe to be foreground instead of a fixed 3s.
+            ActionExecutor.waitForNode(
+                rootProvider = { service.getRootNode() },
+                timeoutMs = 6000
+            ) { it.packageName?.toString() == PACKAGE }
 
             // Verify location is now working
             val verifyOcr = ScreenReader.captureAndRead(service)
