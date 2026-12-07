@@ -176,10 +176,11 @@ object PickMeScript {
         name = "Resume PickMe",
         waitCondition = { true },
         timeoutMs = 5_000,
-        delayAfterMs = 1000,
+        delayAfterMs = 300,
         action = { _, _ ->
             if (AutomationEngine.bringToForeground(context, PACKAGE)) {
                 Log.i(TAG, "Bringing PickMe back to foreground")
+                awaitForeground()
                 StepResult.Success
             } else {
                 StepResult.Failure("Could not resume PickMe")
@@ -191,15 +192,30 @@ object PickMeScript {
         name = "Launch PickMe",
         waitCondition = { true },
         timeoutMs = 5_000,
-        delayAfterMs = 2000,
+        delayAfterMs = 300,
         action = { _, _ ->
             if (AutomationEngine.launchApp(context, PACKAGE)) {
+                // Rapidly wait for PickMe to be foreground instead of a fixed 2s.
+                awaitForeground()
                 StepResult.Success
             } else {
                 StepResult.Failure("Failed to launch PickMe")
             }
         }
     )
+
+    /**
+     * Polls briefly for PickMe to become the foreground app, so launch/resume
+     * proceed the instant the app is up rather than after a fixed delay. The
+     * subsequent home-screen step still waits for the interactive UI.
+     */
+    private suspend fun awaitForeground(timeoutMs: Long = 6000) {
+        val service = AutomataAccessibilityService.instance.value ?: return
+        ActionExecutor.waitForNode(
+            rootProvider = { service.getRootNode() },
+            timeoutMs = timeoutMs
+        ) { it.packageName?.toString() == PACKAGE }
+    }
 
     private fun waitForHomeScreen() = AutomationStep(
         name = "Wait for PickMe home screen",
@@ -253,8 +269,8 @@ object PickMeScript {
         name = "Dismiss rate previous ride popup",
         waitCondition = { root -> root.packageName?.toString() == PACKAGE },
         timeoutMs = 6_000,
-        delayBeforeMs = 600,
-        delayAfterMs = 500,
+        delayBeforeMs = 300,
+        delayAfterMs = 300,
         action = { root, _ ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Skip("No accessibility service")
@@ -267,13 +283,24 @@ object PickMeScript {
                     t.contains("tip your") || t.contains("feedback")
             }
 
-            // Poll briefly for the rating popup to appear (up to ~3 checks).
-            // Break immediately once detected so we don't slow down the common
-            // case where there's no popup at all.
+            // A screen that proves no rate popup is (or will be) showing, so we
+            // can skip instantly instead of polling for one that isn't coming.
+            fun noRatePopupPossible(text: String): Boolean {
+                val t = text.lowercase()
+                return t.contains("where are you going") ||
+                    t.contains("location update failed") ||
+                    (t.contains("pickup") && t.contains("drop"))
+            }
+
+            // Poll briefly for the rating popup to appear, but bail the moment
+            // either the popup shows OR a definitive non-rating screen shows.
             var ocr = ScreenReader.captureAndRead(service)
             var attempts = 0
-            while ((ocr == null || !isRatingContext(ocr.fullText)) && attempts < 2) {
-                kotlinx.coroutines.delay(600)
+            while ((ocr == null ||
+                    (!isRatingContext(ocr.fullText) && !noRatePopupPossible(ocr.fullText))) &&
+                attempts < 2
+            ) {
+                kotlinx.coroutines.delay(400)
                 ocr = ScreenReader.captureAndRead(service)
                 attempts++
             }
@@ -419,7 +446,7 @@ object PickMeScript {
             AutomationEngine.forceCloseApp(context, PACKAGE)
             kotlinx.coroutines.delay(1500)
             AutomationEngine.launchApp(context, PACKAGE)
-            kotlinx.coroutines.delay(2000)
+            awaitForeground()
             StepResult.Retry("Rides not available, relaunched app")
         }
     )
@@ -553,22 +580,47 @@ object PickMeScript {
                 timeoutMs = 6000
             ) { it.packageName?.toString() == PACKAGE }
 
-            // Verify location is now working
-            val verifyOcr = ScreenReader.captureAndRead(service)
-            if (verifyOcr != null) {
-                val stillHasError = verifyOcr.fullText.contains("location update failed", true) ||
-                        verifyOcr.fullText.contains("location is off", true) ||
-                        verifyOcr.fullText.contains("location disabled", true)
-                if (stillHasError) {
-                    Log.w(TAG, "Location still appears to be off after toggle attempt")
-                    return@AutomationStep StepResult.Failure("Could not enable location services")
-                }
+            // After relaunch PickMe re-checks location and keeps its
+            // "location off" popup up for a couple of seconds before clearing
+            // it and loading the map/search. Poll until the home screen is
+            // genuinely ready (search bar present, error gone) so the next
+            // steps don't try to enter the pickup on a not-ready screen.
+            val homeReady = awaitPickMeHomeReady(service, timeoutMs = 12000)
+            if (!homeReady) {
+                Log.w(TAG, "PickMe home not ready after enabling location")
+                return@AutomationStep StepResult.Failure("Could not enable location services")
             }
 
-            Log.i(TAG, "Location enabled successfully, PickMe relaunched")
+            Log.i(TAG, "Location enabled and PickMe home ready")
             StepResult.Success
         }
     )
+
+    /**
+     * Polls OCR until PickMe's home screen is ready to use after a location
+     * relaunch: the search bar is showing and the "location off" popup has
+     * cleared. Returns false on timeout (location likely still off).
+     */
+    private suspend fun awaitPickMeHomeReady(
+        service: AutomataAccessibilityService,
+        timeoutMs: Long
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val ocr = ScreenReader.captureAndRead(service)
+            if (ocr != null) {
+                val text = ocr.fullText.lowercase()
+                val hasError = text.contains("location update failed") ||
+                    text.contains("location is off") ||
+                    text.contains("location disabled")
+                val ready = text.contains("where are you going") ||
+                    (text.contains("pickup") && text.contains("drop"))
+                if (ready && !hasError) return true
+            }
+            kotlinx.coroutines.delay(300)
+        }
+        return false
+    }
 
     /**
      * Step 1: Tap "Where are you going?" on the home screen.
@@ -622,7 +674,7 @@ object PickMeScript {
                         ActionExecutor.pressBack(service)
                         kotlinx.coroutines.delay(500)
                         AutomationEngine.launchApp(service, PACKAGE)
-                        kotlinx.coroutines.delay(3000)
+                        awaitForeground()
                         return@AutomationStep StepResult.Retry("Enabled location from popup, retrying")
                     }
                 }
@@ -1467,36 +1519,31 @@ object PickMeScript {
         waitCondition = { root ->
             root.packageName?.toString() == PACKAGE
         },
-        timeoutMs = 10_000,
-        delayAfterMs = 2000,
-        maxRetries = 3,
-        action = { root, _ ->
+        timeoutMs = 12_000,
+        delayAfterMs = 500,
+        maxRetries = 1,
+        action = { _, _ ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
-            // Try accessibility first
-            val bookNode = NodeFinder.findByText(root, "Book Now")
-                ?: NodeFinder.findByText(root, "Book now")
-            if (bookNode != null) {
-                Log.i(TAG, "Tapping 'Book Now' via accessibility")
-                if (ActionExecutor.click(bookNode)) {
-                    return@AutomationStep StepResult.Success
-                }
+            // Quick accessibility attempt (instant if the button is a node).
+            val bookNode = NodeFinder.findByText(service.getRootNode(), "Book Now")
+                ?: NodeFinder.findByText(service.getRootNode(), "Book now")
+            if (bookNode != null && ActionExecutor.click(bookNode)) {
+                Log.i(TAG, "Tapped 'Book Now' via accessibility")
+                return@AutomationStep StepResult.Success
             }
 
-            // OCR fallback
-            val ocr = ScreenReader.captureAndRead(service)
-            if (ocr != null) {
-                val bookBlocks = ScreenReader.findTextBlocks(ocr, "Book Now")
-                if (bookBlocks.isNotEmpty() && bookBlocks.first().bounds != null) {
-                    val b = bookBlocks.first().bounds!!
-                    Log.i(TAG, "Tapping 'Book Now' via OCR at (${b.centerX()}, ${b.centerY()})")
-                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-                    return@AutomationStep StepResult.Success
-                }
-            }
+            // OCR path, readiness-gated: PickMe is Flutter, so poll and tap the
+            // instant the button renders at a stable position (no early tap on
+            // a still-animating button).
+            val tapped = ActionExecutor.tapTextWhenReady(
+                service = service,
+                timeoutMs = 9000
+            ) { it.text.contains("Book Now", ignoreCase = true) }
 
-            StepResult.Retry("Could not find 'Book Now' button")
+            if (tapped) StepResult.Success
+            else StepResult.Retry("Could not find 'Book Now' button")
         }
     )
 
@@ -1847,42 +1894,34 @@ object PickMeScript {
             root.packageName?.toString() == PACKAGE
         },
         timeoutMs = 15_000,
-        delayAfterMs = 2000,
-        maxRetries = 5,
-        action = { root, _ ->
+        delayAfterMs = 800,
+        maxRetries = 2,
+        action = { _, _ ->
             val service = AutomataAccessibilityService.instance.value
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
-            // Try accessibility first
-            val confirmNode = NodeFinder.findByText(root, "Confirm pickup")
-                ?: NodeFinder.findByText(root, "Confirm Pickup")
-                ?: NodeFinder.findByText(root, "Confirm")
-            if (confirmNode != null) {
-                Log.i(TAG, "Tapping 'Confirm pickup' via accessibility")
-                if (ActionExecutor.click(confirmNode)) {
-                    return@AutomationStep StepResult.Success
-                }
+            // Quick accessibility attempt (instant if the button is a node).
+            val confirmNode = NodeFinder.findByText(service.getRootNode(), "Confirm pickup")
+                ?: NodeFinder.findByText(service.getRootNode(), "Confirm Pickup")
+            if (confirmNode != null && ActionExecutor.click(confirmNode)) {
+                Log.i(TAG, "Tapped 'Confirm pickup' via accessibility")
+                return@AutomationStep StepResult.Success
             }
 
-            // OCR fallback — look for "CONFIRM PICKUP" button (all caps),
-            // NOT "Confirm your pickup" (title text)
-            val ocr = ScreenReader.captureAndRead(service)
-            if (ocr != null) {
-                SecureLog.verbose(TAG, "Confirm screen OCR: ${ocr.fullText.take(300)}")
-
-                // Prefer the all-caps "CONFIRM PICKUP" button (bottommost match)
-                val blocks = ScreenReader.findTextBlocks(ocr, "CONFIRM PICKUP")
-                    .ifEmpty { ScreenReader.findTextBlocks(ocr, "Confirm") }
-                    .sortedByDescending { it.bounds?.top ?: 0 } // Bottom-most = button
-                if (blocks.isNotEmpty() && blocks.first().bounds != null) {
-                    val b = blocks.first().bounds!!
-                    Log.i(TAG, "Tapping 'CONFIRM PICKUP' via OCR at (${b.centerX()}, ${b.centerY()})")
-                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-                    return@AutomationStep StepResult.Success
-                }
+            // OCR path, readiness-gated. Match the CONFIRM PICKUP button but
+            // exclude the "Confirm your pickup" title, and prefer the lowest
+            // match (the button sits at the bottom). Tap only once it is stable.
+            val tapped = ActionExecutor.tapTextWhenReady(
+                service = service,
+                timeoutMs = 12000,
+                preferLowest = true
+            ) { block ->
+                block.text.contains("Confirm", ignoreCase = true) &&
+                    !block.text.contains("your", ignoreCase = true)
             }
 
-            StepResult.Retry("Could not find 'Confirm pickup' button")
+            if (tapped) StepResult.Success
+            else StepResult.Retry("Could not find 'Confirm pickup' button")
         }
     )
 }

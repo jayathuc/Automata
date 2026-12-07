@@ -64,10 +64,10 @@ object ActionExecutor {
      */
     suspend fun tapNodeWhenReady(
         rootProvider: () -> AccessibilityNodeInfo?,
-        predicate: (AccessibilityNodeInfo) -> Boolean,
         timeoutMs: Long = 8000L,
         pollMs: Long = 60L,
-        stableFrames: Int = 2
+        stableFrames: Int = 2,
+        predicate: (AccessibilityNodeInfo) -> Boolean
     ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         var stable = 0
@@ -98,11 +98,14 @@ object ActionExecutor {
      */
     suspend fun tapTextWhenReady(
         service: AccessibilityService,
-        matcher: (OcrTextBlock) -> Boolean,
         region: Rect? = null,
         timeoutMs: Long = 8000L,
         stableFrames: Int = 2,
-        stableTolerancePx: Int = 15
+        stableTolerancePx: Int = 15,
+        // When several blocks match, pick the bottom-most one. Useful when a
+        // title and a button share a word and the button sits lower.
+        preferLowest: Boolean = false,
+        matcher: (OcrTextBlock) -> Boolean
     ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastCx = -1
@@ -114,7 +117,12 @@ object ActionExecutor {
             } else {
                 ScreenReader.captureAndRead(service)
             }
-            val bounds = ocr?.blocks?.firstOrNull { it.bounds != null && matcher(it) }?.bounds
+            val matches = ocr?.blocks?.filter { it.bounds != null && matcher(it) }.orEmpty()
+            val bounds = if (preferLowest) {
+                matches.maxByOrNull { it.bounds!!.top }?.bounds
+            } else {
+                matches.firstOrNull()?.bounds
+            }
             if (bounds != null) {
                 val cx = bounds.centerX()
                 val cy = bounds.centerY()

@@ -260,10 +260,11 @@ object UberScript {
         name = "Resume Uber",
         waitCondition = { true },
         timeoutMs = 5_000,
-        delayAfterMs = 1000,
+        delayAfterMs = 300,
         action = { _, _ ->
             if (AutomationEngine.bringToForeground(context, PACKAGE)) {
                 Log.i(TAG, "Bringing Uber back to foreground")
+                awaitForeground()
                 StepResult.Success
             } else {
                 StepResult.Failure("Could not resume Uber")
@@ -427,15 +428,30 @@ object UberScript {
         name = "Launch Uber",
         waitCondition = { true },
         timeoutMs = 5_000,
-        delayAfterMs = 2000,
+        delayAfterMs = 300,
         action = { _, _ ->
             if (AutomationEngine.launchApp(context, PACKAGE)) {
+                // Rapidly wait for Uber to be foreground instead of a fixed 2s.
+                awaitForeground()
                 StepResult.Success
             } else {
                 StepResult.Failure("Failed to launch Uber")
             }
         }
     )
+
+    /**
+     * Polls briefly for Uber to become the foreground app, so launch/resume
+     * proceed the instant it is up instead of after a fixed delay. Downstream
+     * steps still wait for the specific interactive screen they need.
+     */
+    private suspend fun awaitForeground(timeoutMs: Long = 6000) {
+        val service = AutomataAccessibilityService.instance.value ?: return
+        ActionExecutor.waitForNode(
+            rootProvider = { service.getRootNode() },
+            timeoutMs = timeoutMs
+        ) { it.packageName?.toString() == PACKAGE }
+    }
 
     /**
      * Fail fast with a clear message if Uber is set to Sinhala or Tamil. The
