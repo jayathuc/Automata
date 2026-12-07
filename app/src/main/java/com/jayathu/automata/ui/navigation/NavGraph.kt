@@ -1,5 +1,8 @@
 package com.jayathu.automata.ui.navigation
 
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -10,7 +13,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -366,24 +372,29 @@ fun AutomataNavGraph(
 }
 
 /**
- * Registers an accelerometer listener while [enabled] and fires [onShake]
- * on a hard shake. Kept at the nav-graph level so it works on any screen.
+ * Fires [onShake] on a hard shake, but only while [enabled] AND the app is
+ * actually on screen (lifecycle RESUMED). Kept at the nav-graph level so it
+ * works on any screen.
+ *
+ * The listener must not outlive the resumed state: a composition stays alive
+ * while the activity sits in the background, and automation runs exactly
+ * then, with the phone in the user's hand or a moving vehicle. Registering
+ * for the composition's lifetime let a shake in PickMe/Uber silently open the
+ * report screen, which the user then found when returning to the app.
  */
 @Composable
 private fun ShakeToReportEffect(enabled: Boolean, onShake: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val currentOnShake = androidx.compose.runtime.rememberUpdatedState(onShake)
-    androidx.compose.runtime.DisposableEffect(enabled) {
-        if (!enabled) return@DisposableEffect onDispose { }
-        val sensorManager = context.getSystemService(android.content.Context.SENSOR_SERVICE)
-            as android.hardware.SensorManager
-        val accelerometer = sensorManager.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
-        val detector = ShakeDetector { currentOnShake.value() }
-        if (accelerometer != null) {
-            sensorManager.registerListener(
-                detector, accelerometer, android.hardware.SensorManager.SENSOR_DELAY_UI
-            )
+    val context = LocalContext.current
+    val currentOnShake by rememberUpdatedState(onShake)
+    LifecycleResumeEffect(enabled) {
+        val sensorManager = if (enabled) {
+            context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        } else null
+        val accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val detector = ShakeDetector { currentOnShake() }
+        if (sensorManager != null && accelerometer != null) {
+            sensorManager.registerListener(detector, accelerometer, SensorManager.SENSOR_DELAY_UI)
         }
-        onDispose { sensorManager.unregisterListener(detector) }
+        onPauseOrDispose { sensorManager?.unregisterListener(detector) }
     }
 }

@@ -31,9 +31,10 @@ object ActionExecutor {
     //
     // These replace the "wait a fixed delay, then tap" pattern. They poll
     // aggressively for the target and tap the instant it is present AND ready,
-    // where "ready" is confirmed across [stableFrames] consecutive polls so a
-    // button that is still animating in is not tapped early. Fast when the
-    // target appears, still safe when it lags.
+    // where "ready" must hold across [stableFrames] consecutive polls. For OCR
+    // taps that also means the same position on every poll, so a button that
+    // is still animating in is not tapped early. Fast when the target appears,
+    // still safe when it lags.
 
     /**
      * Polls the accessibility tree for a node matching [predicate] and returns
@@ -58,9 +59,12 @@ object ActionExecutor {
     }
 
     /**
-     * Polls the accessibility tree for a node matching [predicate] and taps it
-     * as soon as it is present, enabled, and stable. Best for apps that expose
-     * a real node tree (e.g. Uber). Returns true if a tap was performed.
+     * Polls the accessibility tree for a node matching [predicate] and clicks
+     * it once it has been present, enabled, and clickable (itself or via an
+     * ancestor) for [stableFrames] consecutive polls. Position is not checked:
+     * ACTION_CLICK does not depend on where the node is drawn. Best for apps
+     * that expose a real node tree (e.g. Uber). Returns true if a click was
+     * performed.
      */
     suspend fun tapNodeWhenReady(
         rootProvider: () -> AccessibilityNodeInfo?,
@@ -94,7 +98,9 @@ object ActionExecutor {
      * Polls OCR for a text block matching [matcher] and taps its center as soon
      * as it appears at a stable position across consecutive reads. Needed for
      * Flutter screens (e.g. PickMe) that do not expose tappable nodes. The OCR
-     * pass is itself the poll interval. Returns true if a tap was performed.
+     * pass (paced by ScreenReader's capture interval) is itself the poll
+     * interval. A failed capture is ignored rather than counted as "target
+     * gone". Returns true if a tap was performed.
      */
     suspend fun tapTextWhenReady(
         service: AccessibilityService,
@@ -117,7 +123,13 @@ object ActionExecutor {
             } else {
                 ScreenReader.captureAndRead(service)
             }
-            val matches = ocr?.blocks?.filter { it.bounds != null && matcher(it) }.orEmpty()
+            if (ocr == null) {
+                // Capture or OCR failed: no evidence either way, so keep the
+                // stability count and try again shortly.
+                delay(100)
+                continue
+            }
+            val matches = ocr.blocks.filter { it.bounds != null && matcher(it) }
             val bounds = if (preferLowest) {
                 matches.maxByOrNull { it.bounds!!.top }?.bounds
             } else {
@@ -352,9 +364,9 @@ object ActionExecutor {
     }
 
     /**
-     * Type text character by character using the clipboard + paste isn't reliable
-     * for Flutter. Instead we dispatch tap on the node's bounds center, then use
-     * the input connection if available.
+     * Taps the center of [node]'s on-screen bounds with a real gesture. Use it
+     * when ACTION_CLICK is ignored (custom views that only react to touch
+     * events). Returns false if [node] is null or the gesture is not delivered.
      */
     suspend fun tapNodeCenter(service: AccessibilityService, node: AccessibilityNodeInfo?): Boolean {
         if (node == null) return false

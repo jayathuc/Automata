@@ -77,8 +77,11 @@ class RideOrchestrator(
         steps.add(comparePrices(config.decisionMode))
 
         // Phase 3: Book the winner
-        // The comparison overlay auto-dismisses after 8s and is hidden during
-        // screenshots so it doesn't interfere with OCR-based booking taps.
+        // The comparison overlay sits at the top of the screen and
+        // auto-dismisses (8s by default). It is NOT hidden from screenshots,
+        // so OCR reads its text while it is up; the booking matchers ("Book
+        // Now", "Confirm pickup", "Choose <type>") don't occur in it, and its
+        // area doesn't overlap the bottom-sheet buttons being tapped.
         steps.addAll(buildConditionalBookingSteps(
             RideApp.PICKME,
             PickMeScript.buildQuickBookingSteps(context)

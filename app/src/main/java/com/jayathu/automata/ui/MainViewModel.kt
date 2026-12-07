@@ -235,6 +235,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (service == null) {
                     // Service disconnected — dismiss any lingering progress notification
                     notificationManager.updateFromState(AutomationState.Idle)
+                    // If a run was in flight, its engine coroutine was cancelled
+                    // with the service and onComplete will never fire. Without
+                    // this, isRunning stays true and every later "Go" is refused
+                    // as "already running" until the process restarts.
+                    if (_automationState.value.isRunning) {
+                        Log.w(TAG, "Accessibility service stopped during a run")
+                        endRunWithoutEngine(
+                            AutomationResult.Failed(
+                                "",
+                                "Automata's accessibility service was stopped during the run. " +
+                                    "Turn it back on in Settings > Accessibility > Automata. " +
+                                    "If this keeps happening, turn off battery optimization for Automata.",
+                                emptyMap()
+                            )
+                        )
+                    }
                     return@collectLatest
                 }
                 service.getEngine()?.state?.collect { engineState ->
@@ -371,10 +387,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Resets the UI after a run that ended without the engine's onComplete
+     * callback (the service died with the run still going).
+     */
+    private fun endRunWithoutEngine(result: AutomationResult) {
+        controlOverlay?.dismiss()
+        controlOverlay = null
+        _automationState.value = _automationState.value.copy(
+            isRunning = false,
+            result = result,
+            runningMode = null
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            DiagnosticsCollector.finishRun(getApplication(), result)
+        }
+    }
+
     fun abortAutomation() {
-        val service = AutomataAccessibilityService.instance.value ?: return
         isAborting = true
-        service.getEngine()?.abort()
+        // Abort even if the service is already gone: the UI must still leave
+        // the "running" state, or the user is stuck behind a dead run.
+        AutomataAccessibilityService.instance.value?.getEngine()?.abort()
         controlOverlay?.dismiss()
         controlOverlay = null
         // Belt-and-braces: clear the progress notification directly before

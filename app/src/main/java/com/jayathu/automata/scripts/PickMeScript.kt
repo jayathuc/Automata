@@ -10,6 +10,7 @@ import com.jayathu.automata.engine.SecureLog
 import com.jayathu.automata.engine.AutomationEngine
 import com.jayathu.automata.engine.AutomationStep
 import com.jayathu.automata.engine.NodeFinder
+import com.jayathu.automata.engine.OcrResult
 import com.jayathu.automata.engine.ScreenReader
 import com.jayathu.automata.engine.StepResult
 import com.jayathu.automata.service.AutomataAccessibilityService
@@ -31,12 +32,27 @@ import com.jayathu.automata.service.AutomataAccessibilityService
  *   3. Tap DROP field → type destination → search results appear
  *   4. Tap search result → map view with ride options panel
  *   5. Ride options panel shows vehicle types + prices + "Book Now"
- *   6. Read price (we do NOT book — only read for comparison)
+ *   6. [buildSteps] reads the price only. Booking ("Book Now" → "Confirm
+ *      pickup") happens in [buildBookingSteps] (race mode) or
+ *      [buildQuickBookingSteps] (after PickMe wins a price comparison).
+ *
+ * If PickMe answers with "Rides is currently unavailable" anywhere between
+ * opening the search and the ride options loading, the flow backs out to the
+ * home screen and restarts from [tapSearchBar] (see [restartIfRidesUnavailable]).
  */
 object PickMeScript {
 
     private const val TAG = "PickMeScript"
     private const val PACKAGE = "com.pickme.passenger"
+
+    // Anchor on [tapSearchBar]: "rides unavailable" recovery restarts here.
+    private const val ANCHOR_OPEN_SEARCH = "pickme_open_search"
+    // Failure reason once recovery gives up; ErrorMapper turns it into a
+    // user-facing message.
+    private const val RIDES_UNAVAILABLE = "PICKME_RIDES_UNAVAILABLE"
+    // The message is usually transient, so allow a couple of fresh passes
+    // through the search before telling the user PickMe is unavailable.
+    private const val MAX_UNAVAILABLE_RESTARTS = 2
 
     // Plus Codes contain a '+' and match this pattern (e.g. "6JRXVVW4+8GQ")
     private val PLUS_CODE_REGEX = Regex("^[2-9A-Z]{4,8}\\+[2-9A-Z]{2,4}$", RegexOption.IGNORE_CASE)
@@ -97,6 +113,7 @@ object PickMeScript {
         if (pickupAddress.isNotBlank()) {
             steps.add(tapPickupFieldAndEnterAddress(pickupAddress))
             steps.add(selectPickupSearchResult(pickupAddress))
+            steps.add(verifyPickupAccepted())
         }
 
         steps.addAll(listOf(
@@ -135,6 +152,7 @@ object PickMeScript {
         if (pickupAddress.isNotBlank()) {
             steps.add(tapPickupFieldAndEnterAddress(pickupAddress))
             steps.add(selectPickupSearchResult(pickupAddress))
+            steps.add(verifyPickupAccepted())
         }
 
         steps.add(tapDropFieldAndEnterDestination(destination))
@@ -217,6 +235,12 @@ object PickMeScript {
         ) { it.packageName?.toString() == PACKAGE }
     }
 
+    /**
+     * Despite the name, this only confirms PickMe is the app in front. The
+     * home screen itself (search bar ready) is established later by
+     * [tapSearchBar], which finds the bar via OCR. The step name is kept
+     * because ErrorMapper and problem-report traces key off it.
+     */
     private fun waitForHomeScreen() = AutomationStep(
         name = "Wait for PickMe home screen",
         waitCondition = { root ->
@@ -388,10 +412,15 @@ object PickMeScript {
     )
 
     /**
-     * Detects if PickMe is showing the "rides is currently not available" screen.
-     * Recovery escalates: first try tapping the back arrow on the popup (cheap —
-     * dismisses the dialog and leaves the app warm). If the popup persists,
-     * force-close and relaunch. Often a transient state, so retries are generous.
+     * Detects if PickMe is showing the "rides is currently not available"
+     * message on its home screen right after launch. Recovery escalates: first
+     * try the popup's back arrow, or system back (cheap: dismisses the dialog
+     * and leaves the app warm). If the message persists, relaunch PickMe with
+     * a cleared task. Often a transient state, so retries are generous.
+     *
+     * This only covers the launch/home stage. The same message appearing later,
+     * after a pickup or destination is entered, is handled by
+     * [restartIfRidesUnavailable].
      */
     private fun handleRidesUnavailable(context: Context) = AutomationStep(
         name = "Check rides availability",
@@ -460,6 +489,71 @@ object PickMeScript {
             text.contains("service unavailable") ||
             text.contains("no rides available")
     }
+
+    /**
+     * PickMe sometimes answers a just-entered pickup (or destination) with
+     * "Rides is currently unavailable". It is usually transient, and opening
+     * the search again from the home screen clears it. If [ocr] shows that
+     * message, back out to PickMe's home screen and return a RestartFrom that
+     * re-runs the flow from [tapSearchBar]: tap the search bar, open the
+     * PICKUP/DROP screen, enter both locations again. Returns null when the
+     * message is not showing, so the caller carries on as normal.
+     *
+     * Bounded by [MAX_UNAVAILABLE_RESTARTS] per run, after which the run fails
+     * with [RIDES_UNAVAILABLE] and a clear "PickMe rides unavailable" message.
+     */
+    private suspend fun restartIfRidesUnavailable(
+        service: AutomataAccessibilityService,
+        ocr: OcrResult?,
+        stage: String
+    ): StepResult? {
+        if (ocr == null || !isRidesUnavailableText(ocr.fullText)) return null
+        Log.w(TAG, "'Rides unavailable' shown at $stage; returning home to reopen the search")
+        SecureLog.verbose(TAG, "Rides unavailable OCR ($stage): ${ocr.fullText.take(300)}")
+        if (!returnToHomeScreen(service)) {
+            Log.w(TAG, "Could not confirm PickMe home screen; restarting anyway")
+        }
+        return StepResult.RestartFrom(ANCHOR_OPEN_SEARCH, RIDES_UNAVAILABLE, MAX_UNAVAILABLE_RESTARTS)
+    }
+
+    /**
+     * Backs out of whatever PickMe screen is showing (a popup, the
+     * PICKUP/DROP screen with its keyboard, the ride options) until the home
+     * screen with the "Where are you going?" bar is in front. Checks before
+     * every back press, so it never presses back on the home screen itself
+     * (which would close PickMe). If PickMe leaves the foreground it is
+     * brought back, and if back navigation never reaches home it is
+     * relaunched with a cleared task. Returns true once home is confirmed.
+     */
+    private suspend fun returnToHomeScreen(service: AutomataAccessibilityService): Boolean {
+        repeat(5) {
+            if (service.getRootNode()?.packageName?.toString() != PACKAGE) {
+                AutomationEngine.bringToForeground(service, PACKAGE)
+                awaitForeground()
+            }
+            val ocr = ScreenReader.captureAndRead(service)
+            if (ocr != null && isHomeScreen(ocr.fullText)) {
+                Log.i(TAG, "Back on PickMe home screen")
+                return true
+            }
+            ActionExecutor.pressBack(service)
+            kotlinx.coroutines.delay(600)
+        }
+        Log.w(TAG, "Back navigation did not reach PickMe home; relaunching")
+        AutomationEngine.launchApp(service, PACKAGE)
+        awaitForeground()
+        return awaitPickMeHomeReady(service, timeoutMs = 10_000)
+    }
+
+    /**
+     * PickMe's home screen: its "Where are you going?" bar is visible, and
+     * neither the PICKUP/DROP screen (whose DROP placeholder uses the same
+     * words) nor the unavailable message is showing.
+     */
+    private fun isHomeScreen(text: String): Boolean =
+        text.contains("where are you going", ignoreCase = true) &&
+            !(text.contains("PICKUP") && text.contains("DROP")) &&
+            !isRidesUnavailableText(text)
 
     /**
      * Check if PickMe shows a location error (e.g., "location update failed").
@@ -587,14 +681,31 @@ object PickMeScript {
             // steps don't try to enter the pickup on a not-ready screen.
             val homeReady = awaitPickMeHomeReady(service, timeoutMs = 12000)
             if (!homeReady) {
-                Log.w(TAG, "PickMe home not ready after enabling location")
-                return@AutomationStep StepResult.Failure("Could not enable location services")
+                // Only blame location if its error is what is still showing.
+                // Something else covering the home screen (a rating popup, the
+                // rides-unavailable message) is left to the later steps, which
+                // handle those, instead of failing the whole run here.
+                val stillLocationError = ScreenReader.captureAndRead(service)
+                    ?.let { hasLocationErrorText(it.fullText) } ?: false
+                if (stillLocationError) {
+                    Log.w(TAG, "Location error still showing after enabling location")
+                    return@AutomationStep StepResult.Failure("Could not enable location services")
+                }
+                Log.w(TAG, "PickMe home not confirmed after enabling location; continuing")
+                return@AutomationStep StepResult.Success
             }
 
             Log.i(TAG, "Location enabled and PickMe home ready")
             StepResult.Success
         }
     )
+
+    private fun hasLocationErrorText(raw: String): Boolean {
+        val text = raw.lowercase()
+        return text.contains("location update failed") ||
+            text.contains("location is off") ||
+            text.contains("location disabled")
+    }
 
     /**
      * Polls OCR until PickMe's home screen is ready to use after a location
@@ -610,9 +721,7 @@ object PickMeScript {
             val ocr = ScreenReader.captureAndRead(service)
             if (ocr != null) {
                 val text = ocr.fullText.lowercase()
-                val hasError = text.contains("location update failed") ||
-                    text.contains("location is off") ||
-                    text.contains("location disabled")
+                val hasError = hasLocationErrorText(text)
                 val ready = text.contains("where are you going") ||
                     (text.contains("pickup") && text.contains("drop"))
                 if (ready && !hasError) return true
@@ -625,9 +734,11 @@ object PickMeScript {
     /**
      * Step 1: Tap "Where are you going?" on the home screen.
      * After tap, the PICKUP/DROP screen should appear (detected by "PICKUP" or "DROP" in OCR).
+     * Anchored ([ANCHOR_OPEN_SEARCH]): "rides unavailable" recovery restarts here.
      */
     private fun tapSearchBar() = AutomationStep(
         name = "Tap search bar on home screen",
+        anchor = ANCHOR_OPEN_SEARCH,
         waitCondition = { root ->
             root.packageName?.toString() == PACKAGE
         },
@@ -640,7 +751,12 @@ object PickMeScript {
 
             // OCR to find "Where are you going?" on home screen
             val ocr = ScreenReader.captureAndRead(service)
-            var tapY = 1163f
+            restartIfRidesUnavailable(service, ocr, "home screen")?.let { return@AutomationStep it }
+            // Only tap where OCR actually found the bar. The old blind fallback
+            // (fixed Y=1163) no longer matches PickMe's home layout (the bar now
+            // sits near Y=520 under a greeting on a 2340px screen), so it tapped
+            // the map. Retrying with a fresh read is safer than guessing.
+            var tapY: Float? = null
             if (ocr != null) {
                 // Handle PickMe's in-app "location update failed" popup
                 // This popup has "Cancel" and "Setting" buttons and covers the search bar
@@ -693,6 +809,11 @@ object PickMeScript {
                 }
             }
 
+            if (tapY == null) {
+                SecureLog.verbose(TAG, "Search bar not in OCR: ${ocr?.fullText?.take(300)}")
+                return@AutomationStep StepResult.Retry("Search bar not found on PickMe home screen")
+            }
+
             Log.i(TAG, "Tapping search bar at (${screenCenterX(service)}, $tapY)")
             ActionExecutor.tapAtCoordinates(service, screenCenterX(service), tapY)
 
@@ -732,6 +853,7 @@ object PickMeScript {
 
             // Tap the PICKUP field area via OCR
             val ocr = ScreenReader.captureAndRead(service)
+            restartIfRidesUnavailable(service, ocr, "pickup entry")?.let { return@AutomationStep it }
             if (ocr != null) {
                 val pickupBlocks = ScreenReader.findTextBlocks(ocr, "PICKUP")
                 val yourLocationBlocks = ScreenReader.findTextBlocks(ocr, "Your Location")
@@ -768,6 +890,8 @@ object PickMeScript {
                         "Book for", "One way", "Return trip", "Your Location", "Where are you going")
                     while (System.currentTimeMillis() - pollStart < 2500) {
                         val pollOcr = ScreenReader.captureAndRead(service)
+                        restartIfRidesUnavailable(service, pollOcr, "pickup suggestions")
+                            ?.let { return@AutomationStep it }
                         val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
                         if (pollOcr != null &&
                             ScreenReader.hasSearchSuggestions(service, pollOcr, skipTexts, fieldsBottom)) {
@@ -803,6 +927,7 @@ object PickMeScript {
             kotlinx.coroutines.delay(50)
 
             val ocr = ScreenReader.captureAndRead(service)
+            restartIfRidesUnavailable(service, ocr, "pickup results")?.let { return@AutomationStep it }
             if (ocr != null) {
                 SecureLog.verbose(TAG, "Pickup search results OCR: ${ocr.fullText.take(400)}")
 
@@ -843,10 +968,48 @@ object PickMeScript {
     )
 
     /**
+     * Right after a pickup is chosen, PickMe checks whether it can serve that
+     * spot, and when it can't it shows "Rides is currently unavailable"
+     * instead of moving on to the DROP field. Watch briefly for that message
+     * and, if it shows, go back home and reopen the search
+     * ([restartIfRidesUnavailable]). Ends early once two reads in a row show
+     * the PICKUP/DROP screen without the message, so the normal case costs
+     * well under a second. Later steps re-check, in case the message is slow.
+     */
+    private fun verifyPickupAccepted() = AutomationStep(
+        name = "Verify pickup accepted",
+        waitCondition = { root -> root.packageName?.toString() == PACKAGE },
+        timeoutMs = 5_000,
+        delayAfterMs = 0,
+        maxRetries = 0,
+        action = { _, _ ->
+            val service = AutomataAccessibilityService.instance.value
+                ?: return@AutomationStep StepResult.Skip("No accessibility service")
+
+            val deadline = System.currentTimeMillis() + 2_500
+            var cleanReads = 0
+            while (System.currentTimeMillis() < deadline) {
+                val ocr = ScreenReader.captureAndRead(service)
+                restartIfRidesUnavailable(service, ocr, "after pickup selected")
+                    ?.let { return@AutomationStep it }
+                if (ocr != null && ocr.fullText.contains("DROP")) {
+                    cleanReads++
+                    if (cleanReads >= 2) break
+                } else {
+                    cleanReads = 0
+                }
+            }
+            StepResult.Skip("Pickup accepted")
+        }
+    )
+
+    /**
      * Step 2: On the PICKUP/DROP screen, tap the DROP field and enter destination.
      * The DROP field shows "Where are you going?" as placeholder.
-     * After tapping, the keyboard should be active. We try accessibility setText first,
-     * then fall back to tapping individual keyboard characters.
+     * Taps the field via OCR to focus it, then sets the text on the second
+     * editable node (PICKUP is the first) with accessibility ACTION_SET_TEXT.
+     * There is no keyboard-typing fallback: if no editable node is found the
+     * step retries.
      */
     private fun tapDropFieldAndEnterDestination(destination: String) = AutomationStep(
         name = "Enter destination in DROP field",
@@ -862,6 +1025,7 @@ object PickMeScript {
 
             // First, find and tap the DROP field via OCR
             val ocr = ScreenReader.captureAndRead(service)
+            restartIfRidesUnavailable(service, ocr, "destination entry")?.let { return@AutomationStep it }
             if (ocr != null) {
                 SecureLog.verbose(TAG, "PICKUP/DROP screen: ${ocr.fullText.take(300)}")
 
@@ -920,6 +1084,8 @@ object PickMeScript {
                         "Home", "Work", "Office", "Recent", "Favourites", "Favorites", "My places")
                     while (System.currentTimeMillis() - pollStart < 2500) {
                         val pollOcr = ScreenReader.captureAndRead(service)
+                        restartIfRidesUnavailable(service, pollOcr, "destination suggestions")
+                            ?.let { return@AutomationStep it }
                         if (pollOcr != null) {
                             val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
                             val candidates = ScreenReader
@@ -963,6 +1129,7 @@ object PickMeScript {
             // Use OCR to find the search result and tap it via coordinates
             // (accessibility clicks don't work reliably in Flutter)
             val ocr = ScreenReader.captureAndRead(service)
+            restartIfRidesUnavailable(service, ocr, "destination results")?.let { return@AutomationStep it }
             if (ocr != null) {
                 SecureLog.verbose(TAG, "Search results OCR: ${ocr.fullText.take(400)}")
 
@@ -1040,193 +1207,15 @@ object PickMeScript {
                     return@AutomationStep StepResult.Success
                 }
 
+                // Only consulted when no ride options are showing: with prices
+                // on screen, a "not available" label under a single vehicle
+                // type must not throw away a good result.
+                restartIfRidesUnavailable(service, ocr, "ride options")?.let { return@AutomationStep it }
+
                 Log.i(TAG, "Not ride options. hasPrice=$hasPrice hasVehicle=$hasVehicle hasBook=$hasBookButton")
             }
 
             StepResult.Retry("Ride options not visible yet")
-        }
-    )
-
-    /**
-     * Navigate to ride options screen for booking.
-     * If already on ride options (prices + vehicle types visible), skip.
-     * If on home screen (after force-close), navigate: tap search → enter pickup → enter destination → select result → wait for ride options.
-     */
-    private fun ensureOnRideOptionsScreen(destination: String, pickupAddress: String) = AutomationStep(
-        name = "Navigate to ride options",
-        waitCondition = { root ->
-            root.packageName?.toString() == PACKAGE
-        },
-        timeoutMs = 45_000,
-        maxRetries = 2,
-        delayAfterMs = 1500,
-        action = { root, _ ->
-            val service = AutomataAccessibilityService.instance.value
-                ?: return@AutomationStep StepResult.Failure("No accessibility service")
-
-            // Check if already on ride options screen
-            val ocr = ScreenReader.captureAndRead(service)
-            if (ocr != null) {
-                val hasPrice = ocr.fullText.contains("Rs", true) || ocr.fullText.contains("LKR", true)
-                val hasVehicle = ocr.fullText.contains("Bike", true) ||
-                        ocr.fullText.contains("Tuk", true) ||
-                        ocr.fullText.contains("Car", true) ||
-                        ocr.fullText.contains("Mini", true)
-                val hasBookButton = ocr.fullText.contains("Book", true)
-                if (hasPrice || (hasVehicle && hasBookButton)) {
-                    Log.i(TAG, "Already on ride options screen")
-                    return@AutomationStep StepResult.Success
-                }
-                Log.i(TAG, "Not on ride options, navigating from home screen...")
-                SecureLog.verbose(TAG, "Current screen: ${ocr.fullText.take(200)}")
-            }
-
-            // Step 1: Tap "Where are you going?" search bar
-            var searchTapY = 1163f
-            if (ocr != null) {
-                // Check if already on PICKUP/DROP screen
-                if (ocr.fullText.contains("PICKUP", ignoreCase = false) &&
-                    ocr.fullText.contains("DROP", ignoreCase = false)) {
-                    Log.i(TAG, "Already on PICKUP/DROP screen, skipping search bar tap")
-                } else {
-                    val blocks = ScreenReader.findTextBlocks(ocr, "Where are you going")
-                    if (blocks.isNotEmpty() && blocks.first().bounds != null) {
-                        searchTapY = blocks.first().bounds!!.centerY().toFloat()
-                    }
-                    Log.i(TAG, "Tapping search bar at (${screenCenterX(service)}, $searchTapY)")
-                    ActionExecutor.tapAtCoordinates(service, screenCenterX(service), searchTapY)
-                    kotlinx.coroutines.delay(2000)
-                }
-            } else {
-                ActionExecutor.tapAtCoordinates(service, screenCenterX(service), searchTapY)
-                kotlinx.coroutines.delay(2000)
-            }
-
-            // Step 2: Enter pickup address if provided
-            if (pickupAddress.isNotBlank()) {
-                val freshRoot1 = service.getRootNode() ?: root
-                val pickupOcr = ScreenReader.captureAndRead(service)
-                if (pickupOcr != null) {
-                    val pickupBlocks = ScreenReader.findTextBlocks(pickupOcr, "PICKUP")
-                    val yourLocBlocks = ScreenReader.findTextBlocks(pickupOcr, "Your Location")
-                    if (pickupBlocks.isNotEmpty() && pickupBlocks.first().bounds != null) {
-                        val b = pickupBlocks.first().bounds!!
-                        ActionExecutor.tapAtCoordinates(service, screenCenterX(service), b.centerY().toFloat())
-                        kotlinx.coroutines.delay(800)
-                    } else if (yourLocBlocks.isNotEmpty() && yourLocBlocks.first().bounds != null) {
-                        val b = yourLocBlocks.first().bounds!!
-                        ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-                        kotlinx.coroutines.delay(800)
-                    }
-                }
-
-                val fields1 = NodeFinder.findAllNodesRecursive(freshRoot1) { it.isEditable }
-                val pickupField = fields1.firstOrNull()
-                if (pickupField != null) {
-                    SecureLog.verbose(TAG, "Entering pickup: $pickupAddress")
-                    pickupField.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS)
-                    ActionExecutor.clearText(pickupField)
-                    ActionExecutor.setText(pickupField, pickupAddress)
-                    kotlinx.coroutines.delay(2000)
-
-                    // Select pickup result
-                    val pickupResultOcr = ScreenReader.captureAndRead(service)
-                    if (pickupResultOcr != null) {
-                        val pickupWords = pickupAddress.split(" ").filter { it.length > 2 }
-                        val skipTexts = setOf("PICKUP", "DROP", "Saved", "Saved addresses", "Set location", "Set location on map",
-                            "Book for", "One way", "Return trip", "Your Location", "Where are you going")
-                        val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
-                        val candidates = ScreenReader.searchResultCandidates(service, pickupResultOcr, skipTexts, fieldsBottom)
-
-                        val match = pickupWords.firstNotNullOfOrNull { word ->
-                            candidates.find { it.text.contains(word, true) }
-                        } ?: candidates.firstOrNull()
-
-                        if (match?.bounds != null) {
-                            SecureLog.verbose(TAG, "Selecting pickup result: '${match.text}'")
-                            ActionExecutor.tapAtCoordinates(service, screenCenterX(service), match.bounds!!.centerY().toFloat())
-                            kotlinx.coroutines.delay(3000)
-                        }
-                    }
-                }
-            }
-
-            // Step 3: Enter destination in DROP field
-            val freshRoot2 = service.getRootNode() ?: root
-            // Tap DROP field area first
-            val dropOcr = ScreenReader.captureAndRead(service)
-            if (dropOcr != null) {
-                val dropBlocks = ScreenReader.findTextBlocks(dropOcr, "DROP")
-                val whereBlocks = ScreenReader.findTextBlocks(dropOcr, "Where are you going")
-                if (dropBlocks.isNotEmpty() && dropBlocks.first().bounds != null) {
-                    val b = dropBlocks.first().bounds!!
-                    ActionExecutor.tapAtCoordinates(service, screenCenterX(service), b.centerY().toFloat())
-                    kotlinx.coroutines.delay(800)
-                } else if (whereBlocks.isNotEmpty() && whereBlocks.first().bounds != null) {
-                    val b = whereBlocks.first().bounds!!
-                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-                    kotlinx.coroutines.delay(800)
-                }
-            }
-
-            val fields2 = NodeFinder.findAllNodesRecursive(freshRoot2) { it.isEditable }
-            val dropField = if (fields2.size >= 2) {
-                fields2[1] // DROP is second field
-            } else {
-                fields2.firstOrNull()
-            }
-
-            if (dropField != null) {
-                SecureLog.verbose(TAG, "Entering destination: $destination")
-                ActionExecutor.clearText(dropField)
-                ActionExecutor.setText(dropField, destination)
-                kotlinx.coroutines.delay(2000)
-            } else {
-                Log.w(TAG, "No editable field found for destination")
-                return@AutomationStep StepResult.Retry("No destination field found")
-            }
-
-            // Step 4: Select destination result
-            val destOcr = ScreenReader.captureAndRead(service)
-            if (destOcr != null) {
-                SecureLog.verbose(TAG, "Destination results: ${destOcr.fullText.take(400)}")
-                val destWords = destination.split(" ").filter { it.length > 2 }
-                val skipTexts = setOf("PICKUP", "DROP", "Saved", "Saved addresses", "Set location", "Set location on map",
-                    "Book for", "One way", "Return trip", "Your Location", "Where are you going")
-                val fieldsBottom = ScreenReader.inputFieldsBottom(service.getRootNode())
-                val candidates = ScreenReader.searchResultCandidates(service, destOcr, skipTexts, fieldsBottom)
-
-                val match = destWords.firstNotNullOfOrNull { word ->
-                    candidates.find { it.text.contains(word, true) }
-                } ?: candidates.firstOrNull()
-
-                if (match?.bounds != null) {
-                    SecureLog.verbose(TAG, "Selecting destination result: '${match.text}'")
-                    ActionExecutor.tapAtCoordinates(service, screenCenterX(service), match.bounds!!.centerY().toFloat())
-                } else {
-                    Log.w(TAG, "No destination results found")
-                    return@AutomationStep StepResult.Retry("No destination results")
-                }
-            }
-
-            // Step 5: Wait for ride options to load
-            kotlinx.coroutines.delay(4000)
-            val finalOcr = ScreenReader.captureAndRead(service)
-            if (finalOcr != null) {
-                val hasPrice = finalOcr.fullText.contains("Rs", true) || finalOcr.fullText.contains("LKR", true)
-                val hasVehicle = finalOcr.fullText.contains("Bike", true) ||
-                        finalOcr.fullText.contains("Tuk", true) ||
-                        finalOcr.fullText.contains("Car", true) ||
-                        finalOcr.fullText.contains("Mini", true)
-                val hasBookButton = finalOcr.fullText.contains("Book", true)
-                if (hasPrice || (hasVehicle && hasBookButton)) {
-                    Log.i(TAG, "Ride options loaded after navigation")
-                    return@AutomationStep StepResult.Success
-                }
-                SecureLog.verbose(TAG, "Final screen: ${finalOcr.fullText.take(200)}")
-            }
-
-            StepResult.Retry("Ride options not loaded after navigation")
         }
     )
 
@@ -1477,7 +1466,9 @@ object PickMeScript {
                 val service = AutomataAccessibilityService.instance.value
                     ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
-                // On retries, swipe the ride options panel left to reveal hidden options
+                // On retries, drag the ride options row from left to right
+                // (finger moves right), scrolling it back to its start so
+                // options hidden off the left edge come into view
                 if (attempt > 0) {
                     val metrics = service.resources.displayMetrics
                     val screenW = metrics.widthPixels.toFloat()
@@ -1636,7 +1627,7 @@ object PickMeScript {
                 ?: return@AutomationStep StepResult.Failure("No accessibility service")
 
             val (screenW, screenH) = ActionExecutor.getScreenSize(service)
-            // Top-right region: upper 20% by height, right 25% by width.
+            // Top-right region: upper 20% by height, right 30% by width.
             // The pre-accept "Cancel" label lives there in current PickMe builds.
             val topBoundary = screenH * 0.20f
             val rightBoundary = screenW * 0.70f

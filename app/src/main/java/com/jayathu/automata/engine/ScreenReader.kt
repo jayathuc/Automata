@@ -4,11 +4,15 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.coroutines.resume
 
 data class OcrTextBlock(
@@ -27,9 +31,21 @@ object ScreenReader {
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
+    // The system rejects a takeScreenshot request made within ~333 ms of the
+    // previous one (ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT). ML Kit often
+    // finishes faster than that, so any loop that captures back-to-back (e.g.
+    // ActionExecutor.tapTextWhenReady) got a failure on every other call.
+    // Captures are therefore paced and serialized here, once, for all callers.
+    private const val MIN_CAPTURE_INTERVAL_MS = 350L
+    private const val ERROR_INTERVAL_TIME_SHORT = 3 // AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT
+    private val captureMutex = Mutex()
+    private var lastCaptureRequestAt = 0L // SystemClock.uptimeMillis(), guarded by captureMutex
+
     /**
      * Takes a screenshot using AccessibilityService.takeScreenshot() (API 30+)
-     * and returns the bitmap.
+     * and returns the bitmap. Waits out the system's minimum capture interval
+     * instead of failing, and retries once if the system still reports the
+     * interval as too short.
      */
     suspend fun takeScreenshot(service: AccessibilityService): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -37,6 +53,24 @@ object ScreenReader {
             return null
         }
 
+        return captureMutex.withLock {
+            var result: Bitmap? = null
+            for (attempt in 1..2) {
+                val wait = lastCaptureRequestAt + MIN_CAPTURE_INTERVAL_MS - SystemClock.uptimeMillis()
+                if (wait > 0) delay(wait)
+                lastCaptureRequestAt = SystemClock.uptimeMillis()
+                val capture = captureOnce(service)
+                result = capture.bitmap
+                if (result != null || capture.errorCode != ERROR_INTERVAL_TIME_SHORT) break
+            }
+            result
+        }
+    }
+
+    private class Capture(val bitmap: Bitmap?, val errorCode: Int?)
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureOnce(service: AccessibilityService): Capture {
         return suspendCancellableCoroutine { continuation ->
             service.takeScreenshot(
                 android.view.Display.DEFAULT_DISPLAY,
@@ -52,16 +86,17 @@ object ScreenReader {
                             // Convert to software bitmap for ML Kit processing
                             val softBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false)
                             bitmap.recycle()
-                            if (continuation.isActive) continuation.resume(softBitmap)
+                            if (continuation.isActive) continuation.resume(Capture(softBitmap, null))
+                            else softBitmap.recycle()
                         } else {
                             Log.e(TAG, "Failed to create bitmap from screenshot")
-                            if (continuation.isActive) continuation.resume(null)
+                            if (continuation.isActive) continuation.resume(Capture(null, null))
                         }
                     }
 
                     override fun onFailure(errorCode: Int) {
                         Log.e(TAG, "Screenshot failed with error code: $errorCode")
-                        if (continuation.isActive) continuation.resume(null)
+                        if (continuation.isActive) continuation.resume(Capture(null, errorCode))
                     }
                 }
             )

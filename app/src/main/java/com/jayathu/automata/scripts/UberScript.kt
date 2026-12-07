@@ -25,7 +25,10 @@ import com.jayathu.automata.service.AutomataAccessibilityService
  *      (or tap from history below)
  *   4. Select search result → ride options screen
  *   5. Ride types: Tuk, Moto, Zip
- *   6. Read price (do NOT book)
+ *   6. [buildSteps] reads the price only (falling back to the booking screen,
+ *      then cancelling, if the fare is hidden). Booking happens in
+ *      [buildBookingSteps] (race mode) or [buildQuickBookingSteps] (after Uber
+ *      wins a price comparison).
  */
 object UberScript {
 
@@ -176,7 +179,7 @@ object UberScript {
             }
         } else {
             // Non-intercity: submit inside a fare-expired recovery loop. On
-            // popup, dismiss + re-select vehicle + retry (up to 3 attempts).
+            // popup, dismiss + re-select vehicle + retry (up to 2 attempts).
             steps.add(handleForMePrompt())
             steps.add(submitBookingWithFareRecovery(mapped, autoBypassSomeoneElse))
         }
@@ -269,158 +272,6 @@ object UberScript {
             } else {
                 StepResult.Failure("Could not resume Uber")
             }
-        }
-    )
-
-    /**
-     * After resuming Uber, verify the ride options screen still shows the correct destination.
-     * Uber sometimes replaces the destination with a cached location (e.g. "Home") when
-     * the app is brought back from the background.
-     * If the destination is wrong, navigate back to search and re-enter it.
-     */
-    private fun verifyDestinationAfterResume(destination: String) = AutomationStep(
-        name = "Verify destination after resume",
-        waitCondition = { root ->
-            root.packageName?.toString() == PACKAGE
-        },
-        timeoutMs = 30_000,
-        delayAfterMs = 1500,
-        maxRetries = 5,
-        action = { root, _ ->
-            val service = AutomataAccessibilityService.instance.value
-                ?: return@AutomationStep StepResult.Failure("No accessibility service")
-
-            val ocr = ScreenReader.captureAndRead(service)
-            if (ocr == null) {
-                return@AutomationStep StepResult.Retry("Could not read screen")
-            }
-
-            // Check we're on ride options
-            val hasPrice = ocr.fullText.contains("LKR", true) || ocr.fullText.contains("Rs", true)
-            val hasVehicle = ocr.fullText.contains("Moto", true) ||
-                    ocr.fullText.contains("Tuk", true) || ocr.fullText.contains("Zip", true)
-
-            if (!hasPrice || !hasVehicle) {
-                Log.w(TAG, "Not on ride options screen after resume — retrying")
-                return@AutomationStep StepResult.Retry("Not on ride options screen")
-            }
-
-            // Check if the correct destination is shown on screen (route info at the top)
-            val destWords = destination.split(" ").filter { it.length > 2 }
-            val topBlocks = ocr.blocks.filter { block ->
-                val top = block.bounds?.top ?: 0
-                top in 0..400
-            }
-            val topText = topBlocks.joinToString(" ") { it.text }
-            val hasCorrectDest = destWords.any { word ->
-                topText.contains(word, ignoreCase = true)
-            }
-
-            if (hasCorrectDest) {
-                SecureLog.verbose(TAG, "Destination verified after resume: found destination words in '$topText'")
-                return@AutomationStep StepResult.Success
-            }
-
-            // Wrong destination — Uber swapped it (e.g. to "Home")
-            SecureLog.w(TAG, "Wrong destination after resume! Route shows: '$topText', expected words from: '$destination'")
-            Log.i(TAG, "Navigating back to fix destination...")
-
-            // Tap the route/destination area at the top to go back to search
-            val routeBlock = topBlocks.filter { it.text.length > 3 }.lastOrNull { it.bounds != null }
-            if (routeBlock?.bounds != null) {
-                val b = routeBlock.bounds!!
-                Log.i(TAG, "Tapping route area: '${routeBlock.text}' at (${b.centerX()}, ${b.centerY()})")
-                ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-            } else {
-                Log.i(TAG, "Tapping top area to edit route")
-                ActionExecutor.tapAtCoordinates(service, ActionExecutor.screenCenterX(service), ActionExecutor.getScreenSize(service).second * 0.085f)
-            }
-            kotlinx.coroutines.delay(2000)
-
-            // Now on search screen — find and fill destination field
-            val freshRoot = service.getRootNode() ?: root
-            val editFields = NodeFinder.findAllNodesRecursive(freshRoot) { it.isEditable }
-            Log.i(TAG, "Found ${editFields.size} editable field(s) after navigating back")
-
-            val destField = if (editFields.size >= 2) {
-                editFields.find { f ->
-                    val t = f.text?.toString() ?: ""
-                    t.isEmpty() || t.contains("Where to", true) || t.contains("Search", true) ||
-                    t.contains("destination", true)
-                } ?: editFields.last()
-            } else {
-                editFields.firstOrNull()
-            }
-
-            if (destField != null) {
-                ActionExecutor.tapNodeCenter(service, destField)
-                kotlinx.coroutines.delay(500)
-
-                val freshRoot2 = service.getRootNode() ?: freshRoot
-                val freshFields = NodeFinder.findAllNodesRecursive(freshRoot2) { it.isEditable }
-                val activeField = freshFields.find { f ->
-                    val t = f.text?.toString() ?: ""
-                    t.isEmpty() || t.contains("Where to", true) || t.contains("Search", true) ||
-                    t.contains("destination", true)
-                } ?: freshFields.lastOrNull() ?: destField
-
-                ActionExecutor.click(activeField)
-                kotlinx.coroutines.delay(300)
-                activeField.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS)
-                ActionExecutor.clearText(activeField)
-                ActionExecutor.setTextWithRetrigger(activeField, destination)
-                SecureLog.verbose(TAG, "Re-entered destination: $destination")
-                kotlinx.coroutines.delay(1500)
-
-                // Select search result
-                val searchOcr = ScreenReader.captureAndRead(service)
-                if (searchOcr != null) {
-                    val skipTexts = setOf("Pick-up now", "For me", "Search in a different", "Plan your trip", "Where to")
-                    val screenHeight = ActionExecutor.getScreenSize(service).second
-                    val maxY = (screenHeight * 0.65).toInt()
-                    // Get bottom of editable fields to avoid tapping the text field itself
-                    val freshRoot2 = service.getRootNode() ?: root
-                    val editFields = NodeFinder.findAllNodesRecursive(freshRoot2) { it.isEditable }
-                    val fieldsBottom = editFields.maxOfOrNull { f ->
-                        val r = android.graphics.Rect(); f.getBoundsInScreen(r); r.bottom
-                    } ?: (screenHeight * 0.30).toInt()
-                    val minY = fieldsBottom + 20
-                    val candidates = searchOcr.blocks.filter { block ->
-                        val top = block.bounds?.top ?: 0
-                        top in minY..maxY && block.text.length > 3 &&
-                        skipTexts.none { block.text.contains(it, true) }
-                    }.sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
-
-                    val leftTapX = ActionExecutor.getScreenSize(service).first * 0.25f
-
-                    // Word match first
-                    val wordMatch = destWords.firstNotNullOfOrNull { word ->
-                        candidates.find { it.text.contains(word, true) }
-                    }
-                    val distMatch = candidates.find { it.text.contains(Regex("\\d+\\.?\\d*\\s*mi\\b")) }
-                    val match = wordMatch ?: distMatch ?: candidates.firstOrNull()
-
-                    if (match?.bounds != null) {
-                        val b = match.bounds!!
-                        Log.i(TAG, "Selecting corrected destination result: '${match.text}'")
-                        ActionExecutor.tapAtCoordinates(service, leftTapX, b.centerY().toFloat())
-                        kotlinx.coroutines.delay(3000)
-
-                        // Verify we're back on ride options
-                        val afterOcr = ScreenReader.captureAndRead(service)
-                        if (afterOcr != null) {
-                            val backOnRideOptions = (afterOcr.fullText.contains("LKR", true) || afterOcr.fullText.contains("Rs", true)) &&
-                                    (afterOcr.fullText.contains("Moto", true) || afterOcr.fullText.contains("Tuk", true) || afterOcr.fullText.contains("Zip", true))
-                            if (backOnRideOptions) {
-                                Log.i(TAG, "Destination corrected, back on ride options")
-                                return@AutomationStep StepResult.Success
-                            }
-                        }
-                    }
-                }
-            }
-
-            StepResult.Retry("Could not correct destination after resume")
         }
     )
 
@@ -1697,193 +1548,6 @@ object UberScript {
     )
 
     /**
-     * Ensures we're on the ride options screen. If Uber shows the home screen
-     * instead of remembering ride options, navigates through the full search flow.
-     */
-    private fun ensureOnRideOptionsScreen(destination: String, pickupAddress: String) = AutomationStep(
-        name = "Navigate to ride options",
-        waitCondition = { root ->
-            root.packageName?.toString() == PACKAGE
-        },
-        timeoutMs = 45_000,
-        maxRetries = 2,
-        delayAfterMs = 1500,
-        action = { root, _ ->
-            val service = AutomataAccessibilityService.instance.value
-                ?: return@AutomationStep StepResult.Failure("No accessibility service")
-
-            // Check if already on ride options screen
-            val ocr = ScreenReader.captureAndRead(service)
-            if (ocr != null) {
-                val hasPrice = ocr.fullText.contains("LKR", true) || ocr.fullText.contains("Rs", true)
-                val hasVehicle = ocr.fullText.contains("Moto", true) ||
-                        ocr.fullText.contains("Tuk", true) || ocr.fullText.contains("Zip", true)
-                if (hasPrice && hasVehicle) {
-                    Log.i(TAG, "Already on ride options screen")
-                    return@AutomationStep StepResult.Success
-                }
-                Log.i(TAG, "Not on ride options, navigating from home screen...")
-                Log.i(TAG, "Current screen: ${ocr.fullText.take(200)}")
-            }
-
-            // Step 1: Tap "Where to?"
-            val whereNode = NodeFinder.findByText(root, WHERE_TO_TEXT)
-            if (whereNode != null) {
-                Log.i(TAG, "Tapping 'Where to?' via accessibility")
-                ActionExecutor.click(whereNode)
-            } else if (ocr != null) {
-                val blocks = ScreenReader.findTextBlocks(ocr, "Where to")
-                if (blocks.isNotEmpty() && blocks.first().bounds != null) {
-                    val b = blocks.first().bounds!!
-                    Log.i(TAG, "Tapping 'Where to?' via OCR")
-                    ActionExecutor.tapAtCoordinates(service, b.centerX().toFloat(), b.centerY().toFloat())
-                }
-            }
-            kotlinx.coroutines.delay(2000)
-
-            // Step 2: Enter pickup address if provided
-            if (pickupAddress.isNotBlank()) {
-                val freshRoot1 = service.getRootNode() ?: root
-                val fields1 = NodeFinder.findAllNodesRecursive(freshRoot1) { it.isEditable }
-                val pickupField = fields1.firstOrNull()
-                if (pickupField != null) {
-                    Log.i(TAG, "Entering pickup: $pickupAddress")
-                    ActionExecutor.click(pickupField)
-                    kotlinx.coroutines.delay(300)
-                    pickupField.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS)
-                    ActionExecutor.clearText(pickupField)
-                    ActionExecutor.setTextWithRetrigger(pickupField, pickupAddress)
-                    kotlinx.coroutines.delay(1500)
-
-                    // Select pickup result
-                    val pickupOcr = ScreenReader.captureAndRead(service)
-                    if (pickupOcr != null) {
-                        val pickupWords = pickupAddress.split(" ").filter { it.length > 2 }
-                        val skipTexts = setOf("Pick-up now", "For me", "Search in a different", "Plan your trip", "Where to")
-                        val screenSize = ActionExecutor.getScreenSize(service)
-                        val maxY = (screenSize.second * 0.65).toInt()
-                        val editFields1 = NodeFinder.findAllNodesRecursive(service.getRootNode() ?: root) { it.isEditable }
-                        val fieldsBot1 = editFields1.maxOfOrNull { f ->
-                            val r = android.graphics.Rect(); f.getBoundsInScreen(r); r.bottom
-                        } ?: (screenSize.second * 0.30).toInt()
-                        val minY = fieldsBot1 + 20
-                        val candidates = pickupOcr.blocks.filter { block ->
-                            val top = block.bounds?.top ?: 0
-                            top in minY..maxY && block.text.length > 3 &&
-                            skipTexts.none { block.text.contains(it, true) }
-                        }.sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
-
-                        val match = pickupWords.firstNotNullOfOrNull { word ->
-                            candidates.find { it.text.contains(word, true) }
-                        } ?: candidates.firstOrNull()
-
-                        if (match?.bounds != null) {
-                            Log.i(TAG, "Selecting pickup result: '${match.text}'")
-                            ActionExecutor.tapAtCoordinates(service, ActionExecutor.screenCenterX(service), match.bounds!!.centerY().toFloat())
-                            kotlinx.coroutines.delay(2500)
-
-                            // After selecting pickup, Uber may auto-navigate to ride options
-                            // with a cached destination. Check and navigate back if needed.
-                            val afterPickupOcr = ScreenReader.captureAndRead(service)
-                            if (afterPickupOcr != null) {
-                                val hasPrice = afterPickupOcr.fullText.contains("LKR", true) || afterPickupOcr.fullText.contains("Rs", true)
-                                val hasVehicle = afterPickupOcr.fullText.contains("Moto", true) ||
-                                        afterPickupOcr.fullText.contains("Tuk", true) || afterPickupOcr.fullText.contains("Zip", true)
-                                if (hasPrice && hasVehicle) {
-                                    Log.i(TAG, "Uber auto-navigated to ride options after pickup — tapping route to edit destination")
-                                    val routeBlocks = afterPickupOcr.blocks.filter { block ->
-                                        val top = block.bounds?.top ?: 0
-                                        top in 50..350 && block.text.length > 3
-                                    }
-                                    val routeBlock = routeBlocks.lastOrNull { it.bounds != null }
-                                    if (routeBlock?.bounds != null) {
-                                        ActionExecutor.tapAtCoordinates(service, routeBlock.bounds!!.centerX().toFloat(), routeBlock.bounds!!.centerY().toFloat())
-                                    } else {
-                                        ActionExecutor.tapAtCoordinates(service, ActionExecutor.screenCenterX(service), ActionExecutor.getScreenSize(service).second * 0.085f)
-                                    }
-                                    kotlinx.coroutines.delay(2000)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Step 3: Enter destination
-            val freshRoot2 = service.getRootNode() ?: root
-            val fields2 = NodeFinder.findAllNodesRecursive(freshRoot2) { it.isEditable }
-            val destField = if (fields2.size >= 2) {
-                fields2.find { f ->
-                    val t = f.text?.toString() ?: ""
-                    t.isEmpty() || t.contains("Where to", true) || t.contains("Search", true)
-                } ?: fields2.last()
-            } else fields2.firstOrNull()
-
-            if (destField != null) {
-                Log.i(TAG, "Entering destination: $destination")
-                ActionExecutor.click(destField)
-                kotlinx.coroutines.delay(300)
-                destField.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_FOCUS)
-                ActionExecutor.clearText(destField)
-                ActionExecutor.setTextWithRetrigger(destField, destination)
-                kotlinx.coroutines.delay(1500)
-            } else {
-                Log.w(TAG, "No editable field found for destination")
-                return@AutomationStep StepResult.Retry("No destination field found")
-            }
-
-            // Step 4: Select destination result
-            val destOcr = ScreenReader.captureAndRead(service)
-            if (destOcr != null) {
-                val destWords = destination.split(" ").filter { it.length > 2 }
-                val skipTexts = setOf("Pick-up now", "For me", "Search in a different", "Plan your trip", "Where to")
-                val screenSize2 = ActionExecutor.getScreenSize(service)
-                val maxY2 = (screenSize2.second * 0.65).toInt()
-                val editFields2 = NodeFinder.findAllNodesRecursive(service.getRootNode() ?: root) { it.isEditable }
-                val fieldsBot2 = editFields2.maxOfOrNull { f ->
-                    val r = android.graphics.Rect(); f.getBoundsInScreen(r); r.bottom
-                } ?: (screenSize2.second * 0.30).toInt()
-                val minY2 = fieldsBot2 + 20
-                val candidates = destOcr.blocks.filter { block ->
-                    val top = block.bounds?.top ?: 0
-                    top in minY2..maxY2 && block.text.length > 3 &&
-                    skipTexts.none { block.text.contains(it, true) }
-                }.sortedBy { it.bounds?.top ?: Int.MAX_VALUE }
-
-                // Try word match, then distance pattern, then first result
-                val wordMatch = destWords.firstNotNullOfOrNull { word ->
-                    candidates.find { it.text.contains(word, true) }
-                }
-                val distMatch = candidates.find { it.text.contains(Regex("\\d+\\.?\\d*\\s*mi\\b")) }
-                val match = wordMatch ?: distMatch ?: candidates.firstOrNull()
-
-                if (match?.bounds != null) {
-                    Log.i(TAG, "Selecting destination result: '${match.text}'")
-                    ActionExecutor.tapAtCoordinates(service, ActionExecutor.screenCenterX(service), match.bounds!!.centerY().toFloat())
-                } else {
-                    Log.w(TAG, "No destination results found")
-                    return@AutomationStep StepResult.Retry("No destination results")
-                }
-            }
-
-            // Step 5: Wait for ride options to load
-            kotlinx.coroutines.delay(2000)
-            val finalOcr = ScreenReader.captureAndRead(service)
-            if (finalOcr != null) {
-                val hasPrice = finalOcr.fullText.contains("LKR", true) || finalOcr.fullText.contains("Rs", true)
-                val hasVehicle = finalOcr.fullText.contains("Moto", true) ||
-                        finalOcr.fullText.contains("Tuk", true) || finalOcr.fullText.contains("Zip", true)
-                if (hasPrice && hasVehicle) {
-                    Log.i(TAG, "Ride options loaded after navigation")
-                    return@AutomationStep StepResult.Success
-                }
-            }
-
-            StepResult.Retry("Ride options not loaded after navigation")
-        }
-    )
-
-    /**
      * Handle the intercity trip type selection prompt.
      * For long-distance routes, after tapping "Choose [type] Intercity", Uber asks
      * whether to book a one-way or round trip. Always selects one-way and taps Continue.
@@ -2404,20 +2068,28 @@ object UberScript {
             }
 
             // ==== Try accessibility first for the button. ====
-            val noForMeCandidates = listOf(
-                "No, it's for me",
-                "No, It's For Me",
-                "No, it is for me",
-                "it's for me",
-                "For me",
-                "No"
-            )
-            for (label in noForMeCandidates) {
+            // The specific "it's for me" labels are safe to match as
+            // substrings. The generic "For me" / "No" are not: findByText
+            // matches case-insensitive substrings, so "No" hits "Pick-up now"
+            // or "Note to driver", and "For me" hits the rider-selector chip
+            // on the confirm screen (which opens a rider picker). Those two
+            // are matched exactly, and only once the popup itself is showing.
+            val specificLabels = listOf("No, it's for me", "No, it is for me", "it's for me")
+            for (label in specificLabels) {
                 val node = NodeFinder.findByText(root, label, exact = true)
                     ?: NodeFinder.findByText(root, label)
                 if (node != null && ActionExecutor.click(node)) {
                     Log.i(TAG, "Tapped '$label' via accessibility")
                     return@AutomationStep StepResult.Success
+                }
+            }
+            if (NodeFinder.findByText(root, "someone else") != null) {
+                for (label in listOf("For me", "No")) {
+                    val node = NodeFinder.findByText(root, label, exact = true)
+                    if (node != null && ActionExecutor.click(node)) {
+                        Log.i(TAG, "Tapped '$label' via accessibility (popup confirmed)")
+                        return@AutomationStep StepResult.Success
+                    }
                 }
             }
 
@@ -2684,6 +2356,9 @@ object UberScript {
                     kotlinx.coroutines.delay(600)
                 }
                 is StepResult.Failure -> return "failure:${result.reason}"
+                // Sub-steps run outside the sequencer, so there is no anchor
+                // to jump back to; surface it as a failure instead.
+                is StepResult.RestartFrom -> return "failure:${result.reason}"
             }
         }
         return if (isFareExpired(service)) "fare_expired" else "failure:Timed out in '${step.name}'"
@@ -2692,12 +2367,13 @@ object UberScript {
     /**
      * Race-mode booking submission with fare-expired popup recovery.
      *
-     * Runs [tapConfirmPickup] → [handleContinueWithoutFarePrompt] → optionally
+     * Runs [tapConfirmPickup] → [handleConfirmNewFarePrompt] →
+     * [handleContinueWithoutFarePrompt] → optionally
      * [handleNotForSomeoneElsePrompt] as an inline sub-sequence, checking for
      * Uber's "This fare has expired" popup at every sub-step boundary. On
      * detection the popup is dismissed, then the vehicle is re-selected
      * ([selectRideType] + [tapChooseRide]) to refresh the fare, and the submit
-     * sub-sequence retries — up to 3 attempts total. Returns
+     * sub-sequence retries, up to 2 attempts total (maxAttempts). Returns
      * `Failure("UBER_FARE_EXPIRED")` on give-up, which the existing race soft-fail
      * wrapper ([RideOrchestrator.RACE_UBER_BOOKING_FAILED_KEY]) already handles.
      *
@@ -3236,12 +2912,12 @@ object UberScript {
 
     /**
      * Walk through the booking flow (Choose → Confirm pickup → Confirming screen →
-     * expand details → read price) with an internal 3-attempt retry loop that handles
+     * expand details → read price) with an internal 2-attempt retry loop that handles
      * Uber's "fare has expired" popup. Each sub-step runs with its own timeout and
      * retries; between passes we OCR-detect the popup and, if present, tap "Ok" to
      * return to ride options and restart the flow.
      *
-     * Returns Failure("UBER_FARE_EXPIRED") if the popup keeps appearing on 3 attempts.
+     * Returns Failure("UBER_FARE_EXPIRED") if the popup appears on both attempts.
      */
     private fun fallbackEnterBookingAndCapturePrice(uberRideType: String) = AutomationStep(
         name = "Enter Uber booking and capture price",

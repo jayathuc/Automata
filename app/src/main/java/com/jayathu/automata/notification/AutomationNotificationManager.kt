@@ -173,8 +173,14 @@ class AutomationNotificationManager(private val context: Context) {
                 1, // distinct request code so it doesn't collide with the content intent
                 Intent(context, MainActivity::class.java).apply {
                     putExtra(MainActivity.EXTRA_OPEN_REPORT, true)
-                    // A fresh task so the extra is always delivered via onCreate
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    // NEW_TASK reuses the app's existing task when there is
+                    // one. CLEAR_TOP + SINGLE_TOP then hands the extra to the
+                    // running MainActivity via onNewIntent (keeping its state)
+                    // instead of destroying and recreating it. With no running
+                    // task it starts fresh and the extra arrives in onCreate.
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )

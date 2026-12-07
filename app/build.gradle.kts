@@ -58,6 +58,11 @@ android {
         compose = true
         buildConfig = true
     }
+    testOptions {
+        // Engine code logs through android.util.Log; let the stub return
+        // defaults on the JVM instead of throwing "Method ... not mocked".
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {

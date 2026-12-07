@@ -65,8 +65,11 @@ class AutomationEngine(private val service: AutomataAccessibilityService) {
         }
 
         /**
-         * Force-close an app by killing its background processes and clearing its task.
-         * This ensures the app starts from its home screen on next launch.
+         * Best-effort close via ActivityManager.killBackgroundProcesses. It only
+         * kills the app's process if the app is NOT in the foreground (the OS
+         * ignores it for a visible app) and it does not touch the task stack.
+         * The guaranteed fresh start comes from [launchApp], whose CLEAR_TASK
+         * flag resets the task to the app's launch screen.
          */
         fun forceCloseApp(context: Context, packageName: String) {
             try {

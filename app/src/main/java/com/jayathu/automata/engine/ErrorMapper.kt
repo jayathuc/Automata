@@ -46,6 +46,7 @@ object ErrorMapper {
             stepName.contains("home screen", true) -> "Navigating"
             stepName.contains("Check winner", true) || stepName.contains("Set winner", true) -> "Deciding best ride"
             stepName.contains("rides availability", true) -> "Checking PickMe availability"
+            stepName.contains("pickup accepted", true) -> "Checking pickup location"
             stepName.contains("location services", true) -> "Checking location"
             stepName.contains("Verify", true) && stepName.contains("installed", true) -> "Checking app"
             stepName.contains("Handle", true) && stepName.contains("prompt", true) -> "Handling popup"
@@ -57,6 +58,16 @@ object ErrorMapper {
         // Pre-flight errors (stepName is empty)
         if (stepName.isBlank()) {
             return Pair(reason, "")
+        }
+
+        // PickMe kept answering "Rides is currently unavailable" even after
+        // the script went back home and reopened the search a few times.
+        if (reason.startsWith("PICKME_RIDES_UNAVAILABLE")) {
+            return Pair(
+                "PickMe says rides are currently unavailable.",
+                "Automata reopened PickMe's search a few times, but the message kept coming back. " +
+                    "This is usually temporary on PickMe's side. Try again in a few minutes."
+            )
         }
 
         // Timeout errors

@@ -42,7 +42,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestNotificationPermission()
         enableEdgeToEdge()
-        consumeReportIntent(intent)
+        // On a restore (rotation, process death) the report request was
+        // already handled, and the restored nav back stack keeps whatever
+        // screen the user was on.
+        consumeReportIntent(intent, alreadyHandled = savedInstanceState != null)
         setContent {
             AutomataTheme {
                 val navController = rememberNavController()
@@ -70,11 +73,23 @@ class MainActivity : ComponentActivity() {
         consumeReportIntent(intent)
     }
 
-    private fun consumeReportIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_OPEN_REPORT, false) == true) {
-            intent.removeExtra(EXTRA_OPEN_REPORT)
-            openReportSignal++
-        }
+    /**
+     * Opens the report screen for a fresh tap on the failure notification's
+     * "Report" action, and ignores replays of that tap.
+     *
+     * If the app was not running when "Report" was tapped, that intent became
+     * the task's root intent. Android re-delivers a task's root intent when the
+     * user later reopens the app from Recents (FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+     * and after process death, so without this guard the report screen kept
+     * reappearing on reopen. removeExtra() alone cannot prevent that: it only
+     * edits our local copy, not the system's stored intent.
+     */
+    private fun consumeReportIntent(intent: Intent?, alreadyHandled: Boolean = false) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_REPORT, false) != true) return
+        intent.removeExtra(EXTRA_OPEN_REPORT)
+        val fromRecents = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (alreadyHandled || fromRecents) return
+        openReportSignal++
     }
 
     private fun requestNotificationPermission() {

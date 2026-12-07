@@ -40,7 +40,11 @@ class StepSequencer(
 
         Log.i(TAG, "Starting automation with ${steps.size} steps")
 
-        for ((index, step) in steps.withIndex()) {
+        // Index-driven (not a for-each) so StepResult.RestartFrom can move it
+        // back to an anchored step.
+        var index = 0
+        while (index < steps.size) {
+            val step = steps[index]
             if (abortRequested) {
                 Log.w(TAG, "Abort requested before step ${step.name}")
                 _state.value = AutomationState.Aborted
@@ -56,6 +60,7 @@ class StepSequencer(
             if (step.softFailKey != null && context.failedSoftChains.contains(step.softFailKey)) {
                 Log.i(TAG, "Step ${step.name} fast-skipped: chain '${step.softFailKey}' already failed")
                 _state.value = AutomationState.StepComplete(step.name, index, steps.size)
+                index++
                 continue
             }
 
@@ -63,9 +68,26 @@ class StepSequencer(
                 delay(step.delayBeforeMs)
             }
 
-            val stepResult = executeStep(step, context)
+            val stepResult = when (val raw = executeStep(step, context)) {
+                is StepOutcome.Restart -> {
+                    val target = restartTarget(steps, index, raw, context)
+                    if (target != null) {
+                        DiagnosticsCollector.recordStep(
+                            index, steps.size, step.name, "RESTART",
+                            "${raw.reason}; back to '${steps[target].name}'"
+                        )
+                        index = target
+                        continue
+                    }
+                    // No anchor, or the restart budget is spent: fail with the
+                    // restart reason so the user sees what kept going wrong.
+                    StepOutcome.Failed(raw.reason)
+                }
+                else -> raw
+            }
 
             when (stepResult) {
+                is StepOutcome.Restart -> Unit // resolved above, never reaches here
                 is StepOutcome.Success -> {
                     _state.value = AutomationState.StepComplete(step.name, index, steps.size)
                     Log.i(TAG, "Step ${step.name} completed successfully")
@@ -80,39 +102,38 @@ class StepSequencer(
                     _state.value = AutomationState.StepComplete(step.name, index, steps.size)
                 }
                 is StepOutcome.Failed -> {
-                    if (step.softFailKey != null) {
-                        Log.w(TAG, "Step ${step.name} soft-failed (${step.softFailKey}): ${stepResult.reason}")
-                        DiagnosticsCollector.recordStep(index, steps.size, step.name, "SOFT-FAILED", stepResult.reason)
-                        context.failedSoftChains.add(step.softFailKey)
-                        context.collectedData[step.softFailKey] = stepResult.reason
-                        _state.value = AutomationState.StepComplete(step.name, index, steps.size)
-                        continue
+                    if (step.softFailKey == null) {
+                        Log.e(TAG, "Step ${step.name} failed: ${stepResult.reason}")
+                        DiagnosticsCollector.recordStep(index, steps.size, step.name, "FAILED", stepResult.reason)
+                        _state.value = AutomationState.Error(step.name, stepResult.reason, false)
+                        captureFailureDiagnostics(step.name, stepResult.reason)
+                        attemptBackOut()
+                        return AutomationResult.Failed(step.name, stepResult.reason, context.collectedData)
                     }
-                    Log.e(TAG, "Step ${step.name} failed: ${stepResult.reason}")
-                    DiagnosticsCollector.recordStep(index, steps.size, step.name, "FAILED", stepResult.reason)
-                    _state.value = AutomationState.Error(step.name, stepResult.reason, false)
-                    captureFailureDiagnostics(step.name, stepResult.reason)
-                    attemptBackOut()
-                    return AutomationResult.Failed(step.name, stepResult.reason, context.collectedData)
+                    Log.w(TAG, "Step ${step.name} soft-failed (${step.softFailKey}): ${stepResult.reason}")
+                    DiagnosticsCollector.recordStep(index, steps.size, step.name, "SOFT-FAILED", stepResult.reason)
+                    context.failedSoftChains.add(step.softFailKey)
+                    context.collectedData[step.softFailKey] = stepResult.reason
+                    _state.value = AutomationState.StepComplete(step.name, index, steps.size)
                 }
                 is StepOutcome.TimedOut -> {
-                    if (step.softFailKey != null) {
-                        Log.w(TAG, "Step ${step.name} soft-timed-out (${step.softFailKey})")
-                        DiagnosticsCollector.recordStep(index, steps.size, step.name, "SOFT-TIMEOUT")
-                        context.failedSoftChains.add(step.softFailKey)
-                        context.collectedData[step.softFailKey] =
-                            "Timed out after ${step.timeoutMs}ms at ${step.name}"
-                        _state.value = AutomationState.StepComplete(step.name, index, steps.size)
-                        continue
+                    if (step.softFailKey == null) {
+                        Log.e(TAG, "Step ${step.name} timed out")
+                        DiagnosticsCollector.recordStep(index, steps.size, step.name, "TIMED OUT", "after ${step.timeoutMs}ms")
+                        _state.value = AutomationState.Error(step.name, "Timed out waiting for UI", true)
+                        captureFailureDiagnostics(step.name, "Timed out after ${step.timeoutMs}ms")
+                        attemptBackOut()
+                        return AutomationResult.Failed(step.name, "Timed out after ${step.timeoutMs}ms", context.collectedData)
                     }
-                    Log.e(TAG, "Step ${step.name} timed out")
-                    DiagnosticsCollector.recordStep(index, steps.size, step.name, "TIMED OUT", "after ${step.timeoutMs}ms")
-                    _state.value = AutomationState.Error(step.name, "Timed out waiting for UI", true)
-                    captureFailureDiagnostics(step.name, "Timed out after ${step.timeoutMs}ms")
-                    attemptBackOut()
-                    return AutomationResult.Failed(step.name, "Timed out after ${step.timeoutMs}ms", context.collectedData)
+                    Log.w(TAG, "Step ${step.name} soft-timed-out (${step.softFailKey})")
+                    DiagnosticsCollector.recordStep(index, steps.size, step.name, "SOFT-TIMEOUT")
+                    context.failedSoftChains.add(step.softFailKey)
+                    context.collectedData[step.softFailKey] =
+                        "Timed out after ${step.timeoutMs}ms at ${step.name}"
+                    _state.value = AutomationState.StepComplete(step.name, index, steps.size)
                 }
             }
+            index++
         }
 
         _state.value = AutomationState.Done(context.collectedData.toMap())
@@ -120,8 +141,35 @@ class StepSequencer(
         return AutomationResult.Success(context.collectedData.toMap())
     }
 
+    /**
+     * Index of the step to restart from for [restart], or null when the run
+     * should fail instead: no step at or before [fromIndex] carries the
+     * anchor, or this anchor has used up its restart budget for the run.
+     */
+    private fun restartTarget(
+        steps: List<AutomationStep>,
+        fromIndex: Int,
+        restart: StepOutcome.Restart,
+        context: StepContext
+    ): Int? {
+        val target = (fromIndex downTo 0).firstOrNull { steps[it].anchor == restart.anchor }
+        if (target == null) {
+            Log.e(TAG, "No step anchored '${restart.anchor}' at or before '${steps[fromIndex].name}'")
+            return null
+        }
+        val used = context.restartCounts[restart.anchor] ?: 0
+        if (used >= restart.maxRestarts) {
+            Log.w(TAG, "Restart budget for '${restart.anchor}' used up ($used/${restart.maxRestarts}): ${restart.reason}")
+            return null
+        }
+        context.restartCounts[restart.anchor] = used + 1
+        Log.w(TAG, "Restarting from '${steps[target].name}' (${used + 1}/${restart.maxRestarts}): ${restart.reason}")
+        return target
+    }
+
     private suspend fun executeStep(step: AutomationStep, context: StepContext): StepOutcome {
         var retries = 0
+        var lastRetryReason: String? = null
 
         while (retries <= step.maxRetries) {
             if (abortRequested) return StepOutcome.Failed("Aborted")
@@ -140,10 +188,13 @@ class StepSequencer(
                     is StepResult.Skip -> return StepOutcome.Skipped(result.reason)
                     is StepResult.Retry -> {
                         retries++
+                        lastRetryReason = result.reason
                         Log.w(TAG, "Step ${step.name} retry $retries/${step.maxRetries}: ${result.reason}")
                         delay(500)
                     }
                     is StepResult.Failure -> return StepOutcome.Failed(result.reason)
+                    is StepResult.RestartFrom ->
+                        return StepOutcome.Restart(result.anchor, result.reason, result.maxRestarts)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -157,7 +208,10 @@ class StepSequencer(
             }
         }
 
-        return StepOutcome.Failed("Max retries (${step.maxRetries}) exceeded")
+        // Keep the last retry reason: "Max retries exceeded" alone tells a
+        // problem report nothing about what the step was waiting for.
+        val detail = lastRetryReason?.let { ": $it" } ?: ""
+        return StepOutcome.Failed("Max retries (${step.maxRetries}) exceeded$detail")
     }
 
     private suspend fun waitForCondition(step: AutomationStep): AccessibilityNodeInfo? {
@@ -214,6 +268,7 @@ private sealed class StepOutcome {
     data class Skipped(val reason: String) : StepOutcome()
     data class Failed(val reason: String) : StepOutcome()
     data object TimedOut : StepOutcome()
+    data class Restart(val anchor: String, val reason: String, val maxRestarts: Int) : StepOutcome()
 }
 
 sealed class AutomationResult {
